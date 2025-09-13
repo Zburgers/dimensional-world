@@ -22,7 +22,7 @@ jobs:
     runs-on: ubuntu-latest
     env:
       # Provide these in your repo settings → Secrets and variables → Actions
-      MODRINTH_ID: ${{ vars.MODRINTH_PROJECT_ID }}
+      MODRINTH_ID: ${{ secrets.MODRINTH_PROJECT_ID }}
       MODRINTH_TOKEN: ${{ secrets.MODRINTH_TOKEN }}
 
     steps:
