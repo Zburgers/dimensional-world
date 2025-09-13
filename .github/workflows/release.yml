@@ -22,7 +22,7 @@ jobs:
     runs-on: ubuntu-latest
     env:
       # Provide these in your repo settings → Secrets and variables → Actions
-      MODRINTH_ID: ${{ secrets.MODRINTH_PROJECT_ID }}
+      MODRINTH_ID: ${{ vars.MODRINTH_PROJECT_ID }}
       MODRINTH_TOKEN: ${{ secrets.MODRINTH_TOKEN }}
 
     steps:
@@ -67,11 +67,11 @@ jobs:
           if-no-files-found: error
 
       - name: Publish to Modrinth
-        if: env.MODRINTH_ID != '' && secrets.MODRINTH_TOKEN != ''
+        if: env.MODRINTH_ID != '' && env.MODRINTH_TOKEN != ''
         uses: Kir-Antipov/mc-publish@v3.3
         with:
           modrinth-id: ${{ env.MODRINTH_ID }}
-          modrinth-token: ${{ secrets.MODRINTH_TOKEN }}
+          modrinth-token: ${{ env.MODRINTH_TOKEN }}
 
           files: |
             build/libs/*.jar
