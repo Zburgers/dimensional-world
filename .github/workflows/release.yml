@@ -1,0 +1,92 @@
+name: Release - Build & Publish to Modrinth
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Override version (optional, defaults to tag name without leading 'v')"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-and-publish:
+    runs-on: ubuntu-latest
+    env:
+      # Provide these in your repo settings → Secrets and variables → Actions
+      MODRINTH_ID: ${{ secrets.MODRINTH_PROJECT_ID }}
+      MODRINTH_TOKEN: ${{ secrets.MODRINTH_TOKEN }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: 'gradle'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v3
+
+      - name: Derive version from tag or input
+        id: vars
+        shell: bash
+        run: |
+          if [[ -n "${{ inputs.version }}" ]]; then
+            VERSION="${{ inputs.version }}"
+          elif [[ -n "${{ github.event.release.tag_name }}" ]]; then
+            VERSION="${{ github.event.release.tag_name }}"
+          else
+            VERSION="${GITHUB_REF_NAME}"
+          fi
+          VERSION="${VERSION#v}"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "Resolved version: $VERSION"
+
+      - name: Build with Gradle (version override)
+        run: |
+          chmod +x ./gradlew
+          ./gradlew --no-daemon clean build -Pmod_version=${{ steps.vars.outputs.version }}
+
+      - name: Upload artifacts (build/libs)
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-artifacts
+          path: build/libs/*.jar
+          if-no-files-found: error
+
+      - name: Publish to Modrinth
+        if: env.MODRINTH_ID != '' && secrets.MODRINTH_TOKEN != ''
+        uses: Kir-Antipov/mc-publish@v3.3
+        with:
+          modrinth-id: ${{ env.MODRINTH_ID }}
+          modrinth-token: ${{ secrets.MODRINTH_TOKEN }}
+
+          files: |
+            build/libs/*.jar
+
+          name: ${{ github.event.release.name || format('v{0}', steps.vars.outputs.version) }}
+          version: ${{ steps.vars.outputs.version }}
+          version-type: release
+          changelog: ${{ github.event.release.body || 'See GitHub release notes.' }}
+
+          loaders: neoforge
+          game-versions: 1.21.1
+
+      - name: Attach jars to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: build/libs/*.jar
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

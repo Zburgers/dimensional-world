@@ -1,0 +1,21 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "category": "misc",
+  "key": {
+    "B": {
+      "item": "minecraft:stone_bricks"
+    },
+    "V": {
+      "item": "minecraft:vine"
+    }
+  },
+  "pattern": [
+    " B ",
+    "BVB",
+    " B "
+  ],
+  "result": {
+    "count": 1,
+    "id": "dimensionalworld:portal_frame"
+  }
+}

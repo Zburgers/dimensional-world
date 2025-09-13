@@ -1,0 +1,10 @@
+{
+  "variants": {
+    "axis=x": {
+      "model": "dimensionalworld:block/portal_ns"
+    },
+    "axis=z": {
+      "model": "dimensionalworld:block/portal_ew"
+    }
+  }
+}

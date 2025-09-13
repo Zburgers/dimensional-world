@@ -1,0 +1,30 @@
+{
+  "type": "dimensionalworld:mining_dimension_type",
+  "generator": {
+    "type": "minecraft:flat",
+    "settings": {
+      "biome": "minecraft:plains",
+      "features": true,
+      "lakes": false,
+      "layers": [
+        {
+          "block": "minecraft:bedrock",
+          "height": 1
+        },
+        {
+          "block": "minecraft:stone",
+          "height": 110
+        },
+        {
+          "block": "minecraft:dirt",
+          "height": 5
+        },
+        {
+          "block": "minecraft:grass_block",
+          "height": 1
+        }
+      ],
+      "structure_overrides": "minecraft:mineshafts"
+    }
+  }
+}
