@@ -7,6 +7,7 @@ import net.minecraft.data.recipes.RecipeCategory
 import net.minecraft.data.recipes.RecipeOutput
 import net.minecraft.data.recipes.RecipeProvider
 import net.minecraft.data.recipes.ShapedRecipeBuilder
+import net.minecraft.world.item.ItemStack
 import net.minecraft.world.item.Items
 import java.util.concurrent.CompletableFuture
 
@@ -23,7 +24,7 @@ class DWRecipeProvider(packOutput: PackOutput, lookupProvider: CompletableFuture
             .unlockedBy(getHasName(Items.EMERALD), has(Items.EMERALD))
             .unlockedBy(getHasName(Items.ENDER_PEARL), has(Items.ENDER_PEARL))
             .save(recipeOutput)
-        ShapedRecipeBuilder.shaped(RecipeCategory.MISC, DWItems.PORTAL_FRAME)
+        ShapedRecipeBuilder.shaped(RecipeCategory.MISC, ItemStack(DWItems.PORTAL_FRAME, 4))
             .pattern(" B ")
             .pattern("BVB")
             .pattern(" B ")

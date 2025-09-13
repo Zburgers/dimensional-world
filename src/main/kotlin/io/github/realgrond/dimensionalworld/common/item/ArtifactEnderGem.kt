@@ -30,6 +30,7 @@ class ArtifactEnderGem(properties: Properties) : Item(properties) {
                 1.0f,
                 level.random.nextFloat() * 0.4f + 0.8f
             )
+            ctx.itemInHand.shrink(1)
             return InteractionResult.CONSUME
         }
         return InteractionResult.PASS
