@@ -83,6 +83,8 @@ jobs:
 
           loaders: neoforge
           game-versions: 1.21.1
+          modrinth-dependencies: |
+            ordsPcFz(required)
 
       - name: Attach jars to GitHub Release
         uses: softprops/action-gh-release@v2
