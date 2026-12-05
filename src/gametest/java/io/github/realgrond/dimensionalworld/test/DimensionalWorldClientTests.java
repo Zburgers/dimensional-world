@@ -1,8 +1,11 @@
 package io.github.realgrond.dimensionalworld.test;
 
+import io.github.realgrond.dimensionalworld.common.block.PortalBlock;
 import io.github.realgrond.dimensionalworld.common.registries.DWBlocks;
 import io.github.realgrond.dimensionalworld.common.registries.DWDimensions;
 import io.github.realgrond.dimensionalworld.common.registries.DWItems;
+import io.github.realgrond.dimensionalworld.common.world.DWPortalForcer;
+import io.github.realgrond.dimensionalworld.common.world.DWPortalGeometry;
 import net.fabricmc.fabric.api.client.gametest.v1.FabricClientGameTest;
 import net.fabricmc.fabric.api.client.gametest.v1.context.ClientGameTestContext;
 import net.fabricmc.fabric.api.client.gametest.v1.context.TestServerConnection;
@@ -11,22 +14,32 @@ import net.fabricmc.fabric.api.client.gametest.v1.world.TestWorldSave;
 import net.minecraft.client.Minecraft;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
+import net.minecraft.network.chat.Component;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.util.Mth;
 import net.minecraft.world.InteractionHand;
+import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.EntitySpawnReason;
+import net.minecraft.world.entity.EntityTypes;
+import net.minecraft.world.entity.animal.pig.Pig;
 import net.minecraft.world.inventory.ContainerLevelAccess;
 import net.minecraft.world.inventory.CraftingMenu;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
 import net.minecraft.world.level.Level;
+import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.phys.Vec3;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Set;
+import java.util.UUID;
 
 /**
  * Client-driven playthrough: craft frames, place the ring, light it with an Ender Gem,
@@ -108,6 +121,8 @@ public final class DimensionalWorldClientTests implements FabricClientGameTest {
             // 4. Travel: step into the lit portal from the overworld side.
             moveBoth(context, world, conn, new Vec3(s.origin.getX() + 0.5, s.origin.getY(), s.origin.getZ() + 0.5));
             context.waitFor(client -> client.level != null && client.level.dimension().equals(MINING));
+            String arrival = world.getServer().computeOnServer(server -> checkArrival(conn.getServerPlayer(), MINING));
+            expect(arrival == null, "X-axis entry: " + arrival);
             BlockPos minePortal = world.getServer().computeOnServer(server -> {
                 ServerPlayer sp = conn.getServerPlayer();
                 checkMiningTerrain(server.getLevel(MINING), sp.blockPosition());
@@ -120,6 +135,13 @@ public final class DimensionalWorldClientTests implements FabricClientGameTest {
             moveBoth(context, world, conn, new Vec3(minePortal.getX() + 0.5, minePortal.getY(), minePortal.getZ() + 2.5));
             frame(context, conn, minePortal, "04-mining-arrival");
 
+            // Sky: /time runs in the mining dimension (its default clock is the overworld clock), and
+            // the sky must look like the same sunset at any time of day.
+            setTime(world, 1000);
+            skyShot(context, "05-mining-sky-time-1000");
+            setTime(world, 18000);
+            skyShot(context, "06-mining-sky-time-18000");
+
             // 5. Return: vanilla refreshes the portal cooldown on every tick the player stands inside a
             // portal. The player stepped out at step 4, so the cooldown runs down before re-entry.
             context.waitTicks(PORTAL_TICKS_COOLDOWN);
@@ -128,17 +150,42 @@ public final class DimensionalWorldClientTests implements FabricClientGameTest {
             String returnState = world.getServer().computeOnServer(server -> describePlayer(conn.getServerPlayer(), minePortal));
             Boolean serverBack = world.getServer().computeOnServer(server -> conn.getServerPlayer().level().dimension().equals(Level.OVERWORLD));
             expect(serverBack, "Stepping into the mining portal should return to the overworld. " + returnState);
+            String landing = world.getServer().computeOnServer(server -> {
+                ServerPlayer sp = conn.getServerPlayer();
+                String why = checkArrival(sp, Level.OVERWORLD);
+                if (why != null) return why;
+                BlockPos at = BlockPos.containing(sp.position());
+                return DWPortalGeometry.INSTANCE.interior(s.origin, Direction.Axis.X).contains(at)
+                        ? null : "landed at " + at + ", outside the original opening above " + s.origin;
+            });
+            expect(landing == null, "Return trip: " + landing);
             context.waitFor(client -> client.level != null && client.level.dimension().equals(Level.OVERWORLD));
             Boolean returned = world.getServer().computeOnServer(server ->
                     interiorLit(server.getLevel(Level.OVERWORLD), s.origin) && ringComplete(server.getLevel(Level.OVERWORLD), s.origin));
             expect(returned, "Returning should land in the original overworld portal, which must still be lit");
             moveBoth(context, world, conn, new Vec3(s.origin.getX() + 0.5, s.origin.getY(), s.origin.getZ() + 2.5));
-            frame(context, conn, s.origin, "05-returned-overworld");
+            // Same clock time (18000) in the overworld: night, for contrast with screenshot 06.
+            skyShot(context, "07-overworld-sky-time-18000");
+            setTime(world, 1000);
+            frame(context, conn, s.origin, "08-returned-overworld");
+
+            // 6. A pig goes through the X-axis portal to the mining dimension and back.
+            pigRoundTrip(context, world, s);
+
+            // 7. Z-axis entry from the overworld.
+            zAxisEntry(context, world, conn, s);
+
+            // 8. A mining-dimension portal with no partner builds its exit in the overworld.
+            loneMiningPortal(context, world, conn, s);
+
+            // 9. The exit side is solid stone up to the logical top: the forced exit must not trap.
+            forcedExitInStone(context, world, conn, s);
         }
 
-        // 6. Persistence: reopen the saved world and confirm both portals and the ring are still there.
+        // 10. Persistence: reopen the saved world and confirm both portals and the ring are still there.
         try (TestSingleplayerContext reopened = save.open()) {
             context.waitFor(client -> client.player != null && client.level != null);
+            TestServerConnection conn = reopened.getConnection();
             Boolean persisted = reopened.getServer().computeOnServer(server -> {
                 ServerLevel overworld = server.getLevel(Level.OVERWORLD);
                 ServerLevel mining = server.getLevel(MINING);
@@ -148,9 +195,262 @@ public final class DimensionalWorldClientTests implements FabricClientGameTest {
                         && mining.getBlockState(s.minePortal).is(DWBlocks.INSTANCE.getPORTAL());
             });
             expect(persisted, "Frames and both portals should persist after save and reload");
-            moveBoth(context, reopened, reopened.getConnection(), new Vec3(s.origin.getX() + 0.5, s.origin.getY(), s.origin.getZ() + 2.5));
-            frame(context, reopened.getConnection(), s.origin, "06-after-reload");
+            teleport(context, reopened, conn, Level.OVERWORLD, new Vec3(s.origin.getX() + 0.5, s.origin.getY(), s.origin.getZ() + 2.5));
+            frame(context, conn, s.origin, "13-after-reload");
+
+            // The mining sky after reload, at the 18000 the clock was left on before saving.
+            setTime(reopened, 18000);
+            teleport(context, reopened, conn, MINING, new Vec3(s.minePortal.getX() + 0.5, s.minePortal.getY(), s.minePortal.getZ() + 2.5));
+            skyShot(context, "14-mining-sky-after-reload");
         }
+    }
+
+    // ---- extra travel scenarios ----
+
+    private static void pigRoundTrip(ClientGameTestContext context, TestSingleplayerContext world, Scenario s) {
+        UUID pigId = world.getServer().computeOnServer(server -> {
+            ServerLevel overworld = server.getLevel(Level.OVERWORLD);
+            Pig pig = EntityTypes.PIG.create(overworld, EntitySpawnReason.COMMAND);
+            expect(pig != null, "Pig should spawn");
+            pig.setCustomName(Component.literal("dw-test-pig"));
+            pig.snapTo(s.origin.getX() + 1.0, s.origin.getY(), s.origin.getZ() + 0.5, 0.0F, 0.0F);
+            overworld.addFreshEntity(pig);
+            return pig.getUUID();
+        });
+        waitForServer(context, world, "the pig to reach the mining dimension",
+                server -> server.getLevel(MINING).getEntity(pigId) != null);
+        String there = world.getServer().computeOnServer(server -> {
+            Entity pig = server.getLevel(MINING).getEntity(pigId);
+            BlockPos at = pig.blockPosition();
+            if (at.distManhattan(s.minePortal) > 4) return "pig arrived at " + at + ", far from the mining portal " + s.minePortal;
+            // Send it back straight away instead of waiting out its 300-tick cooldown.
+            pig.snapTo(s.minePortal.getX() + 0.5, s.minePortal.getY(), s.minePortal.getZ() + 0.5, 0.0F, 0.0F);
+            pig.setPortalCooldown(0);
+            return null;
+        });
+        expect(there == null, "Pig outbound: " + there);
+        waitForServer(context, world, "the pig to return to the overworld",
+                server -> server.getLevel(Level.OVERWORLD).getEntity(pigId) != null);
+        String back = world.getServer().computeOnServer(server -> {
+            Entity pig = server.getLevel(Level.OVERWORLD).getEntity(pigId);
+            BlockPos at = pig.blockPosition();
+            boolean inRing = DWPortalGeometry.INSTANCE.interior(s.origin, Direction.Axis.X).contains(at);
+            boolean free = pig.level().noCollision(pig, pig.getBoundingBox());
+            return inRing && free ? null : "pig returned to " + at + " (in original opening: " + inRing + ", collision-free: " + free + ")";
+        });
+        expect(back == null, "Pig return: " + back);
+        context.waitTicks(5);
+        context.takeScreenshot("09-pig-back-in-overworld");
+        world.getServer().runOnServer(server -> server.getLevel(Level.OVERWORLD).getEntity(pigId).discard());
+    }
+
+    private static void zAxisEntry(ClientGameTestContext context, TestSingleplayerContext world, TestServerConnection conn, Scenario s) {
+        BlockPos bottomLeft = s.feet.offset(400, 0, 0);
+        world.getServer().runOnServer(server ->
+                buildLitRing(server.getLevel(Level.OVERWORLD), bottomLeft, Direction.Axis.Z));
+        // A Z-axis opening faces east and west.
+        teleport(context, world, conn, Level.OVERWORLD, new Vec3(bottomLeft.getX() + 2.5, bottomLeft.getY(), bottomLeft.getZ() + 1.0));
+        frame(context, conn, bottomLeft, "10-z-axis-portal");
+        enter(context, world, conn, new Vec3(bottomLeft.getX() + 0.5, bottomLeft.getY(), bottomLeft.getZ() + 1.0), MINING);
+        String arrival = world.getServer().computeOnServer(server -> {
+            ServerPlayer sp = conn.getServerPlayer();
+            String why = checkArrival(sp, MINING);
+            if (why != null) return why;
+            BlockPos portal = findPortal(sp.level(), sp.blockPosition());
+            Direction.Axis axis = sp.level().getBlockState(portal).getValue(PortalBlock.Companion.getAXIS());
+            return axis == Direction.Axis.Z ? null : "exit portal built on axis " + axis + ", expected Z";
+        });
+        expect(arrival == null, "Z-axis entry: " + arrival);
+    }
+
+    private static void loneMiningPortal(ClientGameTestContext context, TestSingleplayerContext world, TestServerConnection conn, Scenario s) {
+        BlockPos bottomLeft = new BlockPos(s.feet.getX(), 53, s.feet.getZ() + 800);
+        String before = world.getServer().computeOnServer(server -> {
+            buildLitRing(server.getLevel(MINING), bottomLeft, Direction.Axis.X);
+            ServerLevel overworld = server.getLevel(Level.OVERWORLD);
+            return new DWPortalForcer(overworld).findClosestPortalPosition(bottomLeft.atY(s.feet.getY()), overworld.getWorldBorder())
+                    .map(BlockPos::toString).orElse(null);
+        });
+        expect(before == null, "No overworld portal should exist near the lone mining portal, found " + before);
+        teleport(context, world, conn, MINING, new Vec3(bottomLeft.getX() + 1.0, bottomLeft.getY(), bottomLeft.getZ() + 2.5));
+        enter(context, world, conn, new Vec3(bottomLeft.getX() + 1.0, bottomLeft.getY(), bottomLeft.getZ() + 0.5), Level.OVERWORLD);
+        String arrival = world.getServer().computeOnServer(server -> {
+            ServerPlayer sp = conn.getServerPlayer();
+            String why = checkArrival(sp, Level.OVERWORLD);
+            if (why != null) return why;
+            BlockPos at = sp.blockPosition();
+            int dx = Math.abs(at.getX() - bottomLeft.getX());
+            int dz = Math.abs(at.getZ() - bottomLeft.getZ());
+            return dx <= 17 && dz <= 17 ? null : "overworld exit built at " + at + ", more than 16 blocks from " + bottomLeft;
+        });
+        expect(arrival == null, "Overworld exit creation: " + arrival);
+        BlockPos created = world.getServer().computeOnServer(server ->
+                findPortal(server.getLevel(Level.OVERWORLD), conn.getServerPlayer().blockPosition()));
+        moveBoth(context, world, conn, Vec3.atBottomCenterOf(created).add(0.0, 0.0, 2.0));
+        frame(context, conn, created, "11-overworld-exit-created");
+    }
+
+    private static void forcedExitInStone(ClientGameTestContext context, TestSingleplayerContext world, TestServerConnection conn, Scenario s) {
+        BlockPos bottomLeft = s.feet.offset(-800, 0, 0);
+        world.getServer().runOnServer(server -> {
+            buildLitRing(server.getLevel(Level.OVERWORLD), bottomLeft, Direction.Axis.X);
+            ServerLevel mining = server.getLevel(MINING);
+            int top = Math.min(mining.getMaxY(), mining.getMinY() + mining.getLogicalHeight() - 1);
+            BlockState stone = Blocks.STONE.defaultBlockState();
+            BlockPos.MutableBlockPos m = new BlockPos.MutableBlockPos();
+            for (int x = bottomLeft.getX() - 22; x <= bottomLeft.getX() + 22; x++) {
+                for (int z = bottomLeft.getZ() - 22; z <= bottomLeft.getZ() + 22; z++) {
+                    for (int y = mining.getMinY() + 1; y <= top; y++) {
+                        mining.setBlock(m.set(x, y, z), stone, Block.UPDATE_CLIENTS | Block.UPDATE_KNOWN_SHAPE);
+                    }
+                }
+            }
+        });
+        teleport(context, world, conn, Level.OVERWORLD, new Vec3(bottomLeft.getX() + 1.0, bottomLeft.getY(), bottomLeft.getZ() + 2.5));
+        enter(context, world, conn, new Vec3(bottomLeft.getX() + 1.0, bottomLeft.getY(), bottomLeft.getZ() + 0.5), MINING);
+        String arrival = world.getServer().computeOnServer(server -> {
+            ServerPlayer sp = conn.getServerPlayer();
+            String why = checkArrival(sp, MINING);
+            if (why != null) return why;
+            // Not trapped: a player-sized box fits one block in front of or behind the arrival spot,
+            // on a sturdy floor.
+            ServerLevel level = sp.level();
+            BlockPos portal = findPortal(level, sp.blockPosition());
+            Direction.Axis axis = level.getBlockState(portal).getValue(PortalBlock.Companion.getAXIS());
+            Direction side = DWPortalGeometry.INSTANCE.along(axis).getClockWise();
+            for (Direction d : new Direction[]{side, side.getOpposite()}) {
+                AABB moved = sp.getBoundingBox().move(d.getStepX(), 0, d.getStepZ());
+                BlockPos floor = BlockPos.containing(moved.getCenter().x, moved.minY - 0.5, moved.getCenter().z);
+                if (level.noCollision(sp, moved) && level.getBlockState(floor).isFaceSturdy(level, floor, Direction.UP)) {
+                    return null;
+                }
+            }
+            return "no walkable lane next to the arrival spot " + sp.blockPosition();
+        });
+        expect(arrival == null, "Forced exit in solid stone: " + arrival);
+        // Look along the cleared lane at the portal.
+        BlockPos at = world.getServer().computeOnServer(server -> conn.getServerPlayer().blockPosition());
+        BlockPos portal = world.getServer().computeOnServer(server -> findPortal(conn.getServerPlayer().level(), at));
+        Direction.Axis axis = world.getServer().computeOnServer(server ->
+                conn.getServerPlayer().level().getBlockState(portal).getValue(PortalBlock.Companion.getAXIS()));
+        Direction side = DWPortalGeometry.INSTANCE.along(axis).getClockWise();
+        moveBoth(context, world, conn, Vec3.atBottomCenterOf(at.relative(side)));
+        context.runOnClient(client -> {
+            client.player.setYRot(side.getOpposite().toYRot());
+            client.player.setXRot(10.0F);
+        });
+        context.waitTicks(10);
+        conn.waitForChunksRender();
+        context.takeScreenshot("12-forced-exit-in-stone");
+    }
+
+    /** Polls a server-side condition once per tick, for up to 200 ticks. */
+    private static void waitForServer(ClientGameTestContext context, TestSingleplayerContext world, String what,
+                                      java.util.function.Predicate<net.minecraft.server.MinecraftServer> condition) {
+        for (int tick = 0; tick < 200; tick++) {
+            if (Boolean.TRUE.equals(world.getServer().computeOnServer(condition::test))) {
+                return;
+            }
+            context.waitTick();
+        }
+        throw new AssertionError("Timed out waiting for " + what);
+    }
+
+    /** Server thread: null if the player arrived safely, otherwise what is wrong. */
+    private static String checkArrival(ServerPlayer sp, ResourceKey<Level> expected) {
+        ServerLevel level = sp.level();
+        if (!level.dimension().equals(expected)) {
+            return "player is in " + level.dimension().identifier() + ", expected " + expected.identifier();
+        }
+        AABB box = sp.getBoundingBox();
+        if (!level.noCollision(sp, box)) {
+            return "player bounding box " + box + " collides with blocks at " + sp.blockPosition();
+        }
+        int floorY = Mth.floor(box.minY - 1.0E-3);
+        if (box.minY - (floorY + 1) > 0.5) {
+            return "player is " + (box.minY - floorY - 1) + " blocks above the floor at " + sp.blockPosition();
+        }
+        boolean footing = false;
+        for (BlockPos p : BlockPos.betweenClosed(
+                BlockPos.containing(box.minX, floorY, box.minZ), BlockPos.containing(box.maxX - 1.0E-4, floorY, box.maxZ - 1.0E-4))) {
+            if (level.getBlockState(p).isFaceSturdy(level, p, Direction.UP)) {
+                footing = true;
+                break;
+            }
+        }
+        if (!footing) {
+            return "no sturdy floor under the player at y=" + floorY + " around " + sp.blockPosition();
+        }
+        for (BlockPos p : BlockPos.betweenClosed(
+                BlockPos.containing(box.minX - 1, box.minY, box.minZ - 1), BlockPos.containing(box.maxX + 1, box.maxY, box.maxZ + 1))) {
+            BlockState st = level.getBlockState(p);
+            if (st.is(DWBlocks.INSTANCE.getPORTAL())
+                    && DWPortalGeometry.INSTANCE.isInIntactPortal(level, p, st.getValue(PortalBlock.Companion.getAXIS()))) {
+                return null;
+            }
+        }
+        return "no lit DW portal with an intact ring next to the player at " + sp.blockPosition();
+    }
+
+    /** Server thread: clears a site, then builds and lights a ring whose opening starts at bottomLeft. */
+    private static void buildLitRing(ServerLevel level, BlockPos bottomLeft, Direction.Axis axis) {
+        for (BlockPos p : BlockPos.betweenClosed(bottomLeft.offset(-4, 0, -4), bottomLeft.offset(4, 5, 4))) {
+            level.setBlock(p, Blocks.AIR.defaultBlockState(), Block.UPDATE_ALL);
+        }
+        for (BlockPos p : BlockPos.betweenClosed(bottomLeft.offset(-4, -2, -4), bottomLeft.offset(4, -1, 4))) {
+            level.setBlock(p, Blocks.STONE.defaultBlockState(), Block.UPDATE_ALL);
+        }
+        for (BlockPos p : DWPortalGeometry.INSTANCE.ring(bottomLeft, axis)) {
+            level.setBlock(p, DWBlocks.INSTANCE.getPORTAL_FRAME().defaultBlockState(), Block.UPDATE_ALL);
+        }
+        expect(new DWPortalForcer(level).lightExistingFrameNear(bottomLeft).isPresent(),
+                "Ring at " + bottomLeft + " on axis " + axis + " should light");
+    }
+
+    /** Scaffolding: moves the player like /tp, then waits for the client to follow and render. */
+    private static void teleport(ClientGameTestContext context, TestSingleplayerContext world, TestServerConnection conn,
+                                 ResourceKey<Level> dim, Vec3 pos) {
+        world.getServer().runOnServer(server -> {
+            ServerPlayer sp = conn.getServerPlayer();
+            sp.teleportTo(server.getLevel(dim), pos.x, pos.y, pos.z, Set.of(), sp.getYRot(), sp.getXRot(), true);
+        });
+        context.waitFor(client -> client.player != null && client.level != null
+                && client.level.dimension().equals(dim) && client.player.position().distanceToSqr(pos) < 0.01, 400);
+        context.waitTicks(5);
+        conn.waitForChunksRender();
+    }
+
+    /** Clears the portal cooldown left by the previous trip, steps into a portal and waits for arrival. */
+    private static void enter(ClientGameTestContext context, TestSingleplayerContext world, TestServerConnection conn,
+                              Vec3 inside, ResourceKey<Level> destination) {
+        world.getServer().runOnServer(server -> conn.getServerPlayer().setPortalCooldown(0));
+        moveBoth(context, world, conn, inside);
+        context.waitFor(client -> client.level != null && client.level.dimension().equals(destination), 400);
+        context.waitTicks(2);
+    }
+
+    /** Runs /time set in the mining dimension and checks the mining clock moved. */
+    private static void setTime(TestSingleplayerContext world, int ticks) {
+        Long now = world.getServer().computeOnServer(server -> {
+            ServerLevel mining = server.getLevel(MINING);
+            server.getCommands().performPrefixedCommand(server.createCommandSourceStack().withLevel(mining), "time set " + ticks);
+            return mining.getDefaultClockTime() % 24000L;
+        });
+        expect(now == ticks, "/time set " + ticks + " in the mining dimension should move its clock, it reads " + now);
+    }
+
+    /** Faces west (where the sun sets) a little above the horizon, without the HUD, and captures the sky. */
+    private static void skyShot(ClientGameTestContext context, String name) {
+        context.runOnClient(client -> {
+            if (!client.gui.hud.isHidden()) client.gui.hud.toggle();
+            client.player.setYRot(90.0F);
+            client.player.setXRot(-8.0F);
+        });
+        context.waitTicks(20);
+        context.takeScreenshot(name);
+        context.runOnClient(client -> {
+            if (client.gui.hud.isHidden()) client.gui.hud.toggle();
+        });
     }
 
     // ---- crafting ----
