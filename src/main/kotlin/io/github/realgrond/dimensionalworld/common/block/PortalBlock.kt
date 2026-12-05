@@ -3,6 +3,7 @@ package io.github.realgrond.dimensionalworld.common.block
 import com.mojang.logging.LogUtils
 import io.github.realgrond.dimensionalworld.common.registries.DWDimensions
 import io.github.realgrond.dimensionalworld.common.world.DWPortalForcer
+import io.github.realgrond.dimensionalworld.common.world.DWPortalGeometry
 import net.minecraft.core.BlockPos
 import net.minecraft.core.Direction
 import net.minecraft.resources.ResourceKey
@@ -89,11 +90,9 @@ class PortalBlock(id: ResourceKey<Block>) : Block(
         neighbourState: BlockState,
         random: RandomSource
     ): BlockState {
-        val dAxis = directionToNeighbour.axis
-        val axis = state.getValue(AXIS)
-        val flag = axis != dAxis && dAxis.isHorizontal
-        return if (!flag && !neighbourState.`is`(this) && !PortalShape.findAnyShape(level, pos, axis).isComplete()) {
-            // Break incomplete portals
+        // Keep the cell only while it belongs to a full 2x3 opening of DW portal inside an intact
+        // 4x5 ring. Ring corners are covered by PortalFrame.affectNeighborsAfterRemoval.
+        return if (!DWPortalGeometry.isInIntactPortal(level, pos, state.getValue(AXIS))) {
             Blocks.AIR.defaultBlockState()
         } else {
             super.updateShape(state, level, ticks, pos, directionToNeighbour, neighbourPos, neighbourState, random)
