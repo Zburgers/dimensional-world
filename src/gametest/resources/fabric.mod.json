@@ -5,7 +5,10 @@
   "name": "Dimensional World Tests",
   "environment": "*",
   "entrypoints": {
-    "fabric-gametest": ["io.github.realgrond.dimensionalworld.test.DimensionalWorldGameTests"],
+    "fabric-gametest": [
+      "io.github.realgrond.dimensionalworld.test.DimensionalWorldGameTests",
+      "io.github.realgrond.dimensionalworld.test.MiningSkyGameTests"
+    ],
     "fabric-client-gametest": ["io.github.realgrond.dimensionalworld.test.DimensionalWorldClientTests"]
   },
   "depends": {
