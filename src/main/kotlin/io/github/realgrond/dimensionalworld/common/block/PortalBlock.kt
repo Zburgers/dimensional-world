@@ -3,17 +3,21 @@ package io.github.realgrond.dimensionalworld.common.block
 import com.mojang.logging.LogUtils
 import io.github.realgrond.dimensionalworld.common.registries.DWDimensions
 import io.github.realgrond.dimensionalworld.common.world.DWPortalForcer
-import net.minecraft.BlockUtil
 import net.minecraft.core.BlockPos
 import net.minecraft.core.Direction
+import net.minecraft.resources.ResourceKey
 import net.minecraft.server.level.ServerLevel
+import net.minecraft.util.BlockUtil
+import net.minecraft.util.RandomSource
 import net.minecraft.world.entity.Entity
+import net.minecraft.world.entity.InsideBlockEffectApplier
 import net.minecraft.world.item.ItemStack
 import net.minecraft.world.level.BlockGetter
 import net.minecraft.world.level.Level
-import net.minecraft.world.level.LevelAccessor
 import net.minecraft.world.level.LevelReader
+import net.minecraft.world.level.ScheduledTickAccess
 import net.minecraft.world.level.block.Block
+import net.minecraft.world.level.block.Blocks
 import net.minecraft.world.level.block.Portal
 import net.minecraft.world.level.block.Rotation
 import net.minecraft.world.level.block.state.BlockState
@@ -23,17 +27,18 @@ import net.minecraft.world.level.block.state.properties.EnumProperty
 import net.minecraft.world.level.border.WorldBorder
 import net.minecraft.world.level.dimension.DimensionType
 import net.minecraft.world.level.material.MapColor
-import net.minecraft.world.level.portal.DimensionTransition
 import net.minecraft.world.level.portal.PortalShape
+import net.minecraft.world.level.portal.TeleportTransition
 import net.minecraft.world.phys.Vec3
 import net.minecraft.world.phys.shapes.CollisionContext
 import net.minecraft.world.phys.shapes.VoxelShape
 import org.slf4j.Logger
 
-class PortalBlock : Block(
+class PortalBlock(id: ResourceKey<Block>) : Block(
     Properties.of()
+        .setId(id)
         .mapColor(MapColor.COLOR_PURPLE)
-        .noCollission()
+        .noCollision()
         .lightLevel { 11 }
         .strength(-1.0f, 3_600_000.0f)
 ), Portal {
@@ -60,8 +65,8 @@ class PortalBlock : Block(
         }
     }
 
-    @Deprecated("Deprecated in Java")
-    override fun getCloneItemStack(level: LevelReader, pos: BlockPos, state: BlockState): ItemStack = ItemStack.EMPTY
+    override fun getCloneItemStack(level: LevelReader, pos: BlockPos, state: BlockState, includeData: Boolean): ItemStack =
+        ItemStack.EMPTY
 
     override fun rotate(state: BlockState, rot: Rotation): BlockState {
         return when (rot) {
@@ -76,24 +81,33 @@ class PortalBlock : Block(
 
     override fun updateShape(
         state: BlockState,
-        facing: Direction,
-        facingState: BlockState,
-        level: LevelAccessor,
-        currentPos: BlockPos,
-        facingPos: BlockPos
+        level: LevelReader,
+        ticks: ScheduledTickAccess,
+        pos: BlockPos,
+        directionToNeighbour: Direction,
+        neighbourPos: BlockPos,
+        neighbourState: BlockState,
+        random: RandomSource
     ): BlockState {
-        val dAxis = facing.axis
+        val dAxis = directionToNeighbour.axis
         val axis = state.getValue(AXIS)
         val flag = axis != dAxis && dAxis.isHorizontal
-        return if (!flag && !facingState.`is`(this) && !PortalShape(level, currentPos, axis).isComplete) {
+        return if (!flag && !neighbourState.`is`(this) && !PortalShape.findAnyShape(level, pos, axis).isComplete()) {
             // Break incomplete portals
-            net.minecraft.world.level.block.Blocks.AIR.defaultBlockState()
+            Blocks.AIR.defaultBlockState()
         } else {
-            super.updateShape(state, facing, facingState, level, currentPos, facingPos)
+            super.updateShape(state, level, ticks, pos, directionToNeighbour, neighbourPos, neighbourState, random)
         }
     }
 
-    override fun entityInside(state: BlockState, level: Level, pos: BlockPos, entity: Entity) {
+    override fun entityInside(
+        state: BlockState,
+        level: Level,
+        pos: BlockPos,
+        entity: Entity,
+        effectApplier: InsideBlockEffectApplier,
+        isPrecise: Boolean
+    ) {
         if (entity.canUsePortal(false)) {
             entity.setAsInsidePortal(this, pos)
         }
@@ -103,20 +117,20 @@ class PortalBlock : Block(
         return 0
     }
 
-    override fun getPortalDestination(level: ServerLevel, entity: Entity, pos: BlockPos): DimensionTransition? {
+    override fun getPortalDestination(level: ServerLevel, entity: Entity, pos: BlockPos): TeleportTransition? {
         // Disallow usage in Nether/End; allow Overworld and any custom dimensions
         val dim = level.dimension()
         if (dim == Level.NETHER || dim == Level.END) return null
-         // Toggle between our dimension and the Overworld
-         val targetKey = if (level.dimension() == DWDimensions.DIMENSION_KEY) Level.OVERWORLD else DWDimensions.DIMENSION_KEY
-         val target = level.server.getLevel(targetKey) ?: return null
+        // Toggle between our dimension and the Overworld
+        val targetKey = if (dim == DWDimensions.DIMENSION_KEY) Level.OVERWORLD else DWDimensions.DIMENSION_KEY
+        val target = level.server.getLevel(targetKey) ?: return null
 
-         val worldBorder: WorldBorder = target.worldBorder
-         val scale = DimensionType.getTeleportationScale(level.dimensionType(), target.dimensionType())
-         val exitPos = worldBorder.clampToBounds(entity.x * scale, entity.y, entity.z * scale)
+        val worldBorder: WorldBorder = target.worldBorder
+        val scale = DimensionType.getTeleportationScale(level.dimensionType(), target.dimensionType())
+        val exitPos = worldBorder.clampToBounds(entity.x * scale, entity.y, entity.z * scale)
 
-         // Treat as a non-Nether portal search/creation (no special nether rules)
-         return getExitPortal(target, entity, pos, exitPos, worldBorder)
+        // Treat as a non-Nether portal search/creation (no special nether rules)
+        return getExitPortal(target, entity, pos, exitPos, worldBorder)
     }
 
     private fun getExitPortal(
@@ -125,12 +139,12 @@ class PortalBlock : Block(
         originPortalPos: BlockPos,
         exitPos: BlockPos,
         worldBorder: WorldBorder
-    ): DimensionTransition? {
+    ): TeleportTransition? {
         val forcer = DWPortalForcer(targetLevel)
         val optional = forcer.findClosestPortalPosition(exitPos, worldBorder)
 
         val rectangle: BlockUtil.FoundRectangle
-        val post: DimensionTransition.PostDimensionTransition
+        val post: TeleportTransition.PostTeleportTransition
         if (optional.isPresent) {
             val blockpos = optional.get()
             val blockstate = targetLevel.getBlockState(blockpos)
@@ -141,7 +155,7 @@ class PortalBlock : Block(
                 Direction.Axis.Y,
                 21
             ) { p -> targetLevel.getBlockState(p) == blockstate }
-            post = DimensionTransition.PLAY_PORTAL_SOUND.then { it.placePortalTicket(blockpos) }
+            post = TeleportTransition.PLAY_PORTAL_SOUND.then { it.placePortalTicket(blockpos) }
         } else {
             val axisFromOrigin = entity.level().getBlockState(originPortalPos).getOptionalValue(AXIS).orElse(Direction.Axis.X)
             var created = forcer.createPortal(exitPos, axisFromOrigin)
@@ -151,11 +165,11 @@ class PortalBlock : Block(
                 created = forcer.createPortal(exitPos, altAxis)
             }
             if (created.isEmpty) {
-                LOGGER.error("Unable to create a portal at $exitPos in ${targetLevel.dimension().location()}, likely blocked by world border or height limits")
+                LOGGER.error("Unable to create a portal at $exitPos in ${targetLevel.dimension().identifier()}, likely blocked by world border or height limits")
                 return null
             }
             rectangle = created.get()
-            post = DimensionTransition.PLAY_PORTAL_SOUND.then(DimensionTransition.PLACE_PORTAL_TICKET)
+            post = TeleportTransition.PLAY_PORTAL_SOUND.then(TeleportTransition.PLACE_PORTAL_TICKET)
         }
 
         return getDimensionTransitionFromExit(entity, originPortalPos, rectangle, targetLevel, post)
@@ -166,8 +180,8 @@ class PortalBlock : Block(
         pos: BlockPos,
         rectangle: BlockUtil.FoundRectangle,
         level: ServerLevel,
-        post: DimensionTransition.PostDimensionTransition
-    ): DimensionTransition {
+        post: TeleportTransition.PostTeleportTransition
+    ): TeleportTransition {
         val blockstate = entity.level().getBlockState(pos)
         val axis: Direction.Axis
         val offset: Vec3
@@ -197,8 +211,8 @@ class PortalBlock : Block(
         speed: Vec3,
         yRot: Float,
         xRot: Float,
-        post: DimensionTransition.PostDimensionTransition
-    ): DimensionTransition {
+        post: TeleportTransition.PostTeleportTransition
+    ): TeleportTransition {
         val blockpos = rectangle.minCorner
         val blockstate = level.getBlockState(blockpos)
         val rectAxis = blockstate.getOptionalValue(BlockStateProperties.HORIZONTAL_AXIS).orElse(Direction.Axis.X)
@@ -217,7 +231,8 @@ class PortalBlock : Block(
             blockpos.z.toDouble() + if (flag) d4 else d2
         )
         val safe = PortalShape.findCollisionFreePosition(targetPos, level, entity, dims)
-        return DimensionTransition(level, safe, vec3, yRot + i, xRot, post)
+        // Absolute rotation (empty relatives set), same as the 1.21 DimensionTransition.
+        return TeleportTransition(level, safe, vec3, yRot + i, xRot, post)
     }
 
     override fun getLocalTransition(): Portal.Transition {

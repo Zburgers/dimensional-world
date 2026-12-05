@@ -2,42 +2,55 @@ package io.github.realgrond.dimensionalworld.common.registries
 
 import io.github.realgrond.dimensionalworld.common.Dimensionalworld
 import io.github.realgrond.dimensionalworld.common.item.ArtifactEnderGem
+import net.minecraft.core.Registry
+import net.minecraft.core.registries.BuiltInRegistries
 import net.minecraft.core.registries.Registries
 import net.minecraft.network.chat.Component
+import net.minecraft.resources.ResourceKey
+import net.minecraft.world.item.BlockItem
 import net.minecraft.world.item.CreativeModeTab
 import net.minecraft.world.item.Item
 import net.minecraft.world.item.ItemStack
-import net.neoforged.bus.api.IEventBus
-import net.neoforged.neoforge.registries.DeferredRegister
-import thedarkcolour.kotlinforforge.neoforge.forge.getValue
 
 object DWItems {
-    val ITEMS: DeferredRegister.Items = DeferredRegister.createItems(Dimensionalworld.ID)
-    val CREATIVE_TABS: DeferredRegister<CreativeModeTab> =
-        DeferredRegister.create(Registries.CREATIVE_MODE_TAB, Dimensionalworld.ID)
 
-    val DW_TAB: CreativeModeTab by CREATIVE_TABS.register("dw_tab") { _ ->
-        CreativeModeTab.builder()
-            .title(Component.translatable("itemGroup.dimensionalworld"))
-            .icon { ARTIFACT_ENDERGEM.defaultInstance }
-            .displayItems {
-                    _, out -> out.acceptAll(
-                listOf(
-                    ARTIFACT_ENDERGEM,
-                    PORTAL_FRAME
-                ).map { ItemStack(it) })
-            }
-            .build()
+    private fun itemKey(name: String): ResourceKey<Item> =
+        ResourceKey.create(Registries.ITEM, Dimensionalworld.rl(name))
+
+    val ARTIFACT_ENDERGEM: ArtifactEnderGem = run {
+        val key = itemKey("artifact_endergem")
+        Registry.register(
+            BuiltInRegistries.ITEM,
+            key,
+            ArtifactEnderGem(Item.Properties().setId(key).stacksTo(1).durability(64))
+        )
     }
 
-    fun register(modBus: IEventBus) {
-        ITEMS.register(modBus)
-        CREATIVE_TABS.register(modBus)
+    val PORTAL_FRAME: Item = run {
+        val key = itemKey("portal_frame")
+        Registry.register(
+            BuiltInRegistries.ITEM,
+            key,
+            BlockItem(DWBlocks.PORTAL_FRAME, Item.Properties().setId(key))
+        )
     }
 
-    val ARTIFACT_ENDERGEM: ArtifactEnderGem by ITEMS.register("artifact_endergem") { _ ->
-        ArtifactEnderGem(Item.Properties().stacksTo(1).durability(64))
+    val DW_TAB: CreativeModeTab = run {
+        val key = ResourceKey.create(Registries.CREATIVE_MODE_TAB, Dimensionalworld.rl("dw_tab"))
+        Registry.register(
+            BuiltInRegistries.CREATIVE_MODE_TAB,
+            key,
+            CreativeModeTab.builder(CreativeModeTab.Row.TOP, 0)
+                .title(Component.translatable("itemGroup.dimensionalworld"))
+                .icon { ARTIFACT_ENDERGEM.defaultInstance }
+                .displayItems { _, output ->
+                    output.acceptAll(listOf(ARTIFACT_ENDERGEM, PORTAL_FRAME).map { ItemStack(it) })
+                }
+                .build()
+        )
     }
-    val PORTAL_FRAME: Item by ITEMS.registerSimpleBlockItem("portal_frame") { DWBlocks.PORTAL_FRAME }
+
+    /** Touching this object runs its initializer, which registers every item and the creative tab. */
+    fun register() {}
 
 }

@@ -2,6 +2,7 @@ package io.github.realgrond.dimensionalworld.common.item
 
 import io.github.realgrond.dimensionalworld.common.world.DWPortalForcer
 import net.minecraft.core.BlockPos
+import net.minecraft.server.level.ServerLevel
 import net.minecraft.sounds.SoundEvents
 import net.minecraft.sounds.SoundSource
 import net.minecraft.world.InteractionResult
@@ -25,7 +26,7 @@ class ArtifactEnderGem(properties: Properties) : Item(properties) {
             level.playSound(
                 null,
                 clickedPos,
-                SoundEvents.ITEM_BREAK,
+                SoundEvents.ITEM_BREAK.value(),
                 SoundSource.BLOCKS,
                 1.0f,
                 level.random.nextFloat() * 0.4f + 0.8f
@@ -37,7 +38,7 @@ class ArtifactEnderGem(properties: Properties) : Item(properties) {
     }
 
     private fun tryCreatePortal(level: Level, pos: BlockPos): Boolean {
-        val server = level as? net.minecraft.server.level.ServerLevel ?: return false
+        val server = level as? ServerLevel ?: return false
         // Allow lighting only in Overworld or custom dimensions (block Nether/End)
         val dim = server.dimension()
         if (dim == Level.NETHER || dim == Level.END) return false

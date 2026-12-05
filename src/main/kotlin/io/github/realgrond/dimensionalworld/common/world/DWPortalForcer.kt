@@ -1,14 +1,15 @@
 package io.github.realgrond.dimensionalworld.common.world
 
+import io.github.realgrond.dimensionalworld.common.block.PortalBlock
 import io.github.realgrond.dimensionalworld.common.registries.DWBlocks
-import net.minecraft.BlockUtil
 import net.minecraft.core.BlockPos
 import net.minecraft.core.Direction
 import net.minecraft.server.level.ServerLevel
+import net.minecraft.util.BlockUtil
 import net.minecraft.util.Mth
-import net.minecraft.world.level.levelgen.Heightmap
 import net.minecraft.world.level.block.state.BlockState
 import net.minecraft.world.level.border.WorldBorder
+import net.minecraft.world.level.levelgen.Heightmap
 import java.util.Optional
 
 /**
@@ -16,20 +17,29 @@ import java.util.Optional
  * - findClosestPortalPosition: search for existing DW portals near a target position
  * - lightExistingFrameNear: detect a 4x5 stone-brick frame with 2x3 air interior and light it with DW portal blocks
  * - createPortal: build a stone-brick frame and DW portal interior at/near a target position
+ *
+ * 26.2 height bounds: getMinY() is the lowest block and getMaxY() the highest (inclusive).
+ * maxBuildHeight below is the exclusive bound the 1.21 code used (getMaxY() + 1).
  */
 class DWPortalForcer(private val level: ServerLevel) {
+
+    private val minBuildHeight: Int get() = level.getMinY()
+    private val maxBuildHeight: Int get() = level.getMaxY() + 1
+
+    /** Highest usable block Y (inclusive). Same as the 1.21 min(maxBuildHeight, minBuildHeight + logicalHeight) - 1. */
+    private val topY: Int get() = minOf(maxBuildHeight, minBuildHeight + level.getHeight()) - 1
 
     fun findClosestPortalPosition(center: BlockPos, worldBorder: WorldBorder): Optional<BlockPos> {
         val radius = 128
         var best: BlockPos? = null
         var bestDist = Double.MAX_VALUE
-        val maxY = minOf(level.maxBuildHeight, level.minBuildHeight + level.logicalHeight) - 1
+        val maxY = topY
 
         for (spiral in BlockPos.spiralAround(center, radius, Direction.EAST, Direction.SOUTH)) {
             if (!worldBorder.isWithinBounds(spiral)) continue
             val top = minOf(maxY, level.getHeight(Heightmap.Types.MOTION_BLOCKING, spiral.x, spiral.z))
             var y = top
-            while (y >= level.minBuildHeight) {
+            while (y >= minBuildHeight) {
                 val p = BlockPos(spiral.x, y, spiral.z)
                 val st = level.getBlockState(p)
                 if (st.`is`(DWBlocks.PORTAL)) {
@@ -71,7 +81,7 @@ class DWPortalForcer(private val level: ServerLevel) {
         var altDist = -1.0
         var altPos: BlockPos? = null
         val worldBorder = level.worldBorder
-        val maxY = minOf(level.maxBuildHeight, level.minBuildHeight + level.logicalHeight) - 1
+        val maxY = topY
         val offset = 1
         val mutable = base.mutable()
 
@@ -80,17 +90,17 @@ class DWPortalForcer(private val level: ServerLevel) {
             if (worldBorder.isWithinBounds(spiral) && worldBorder.isWithinBounds(spiral.relative(dir))) {
                 spiral.move(dir.opposite, 1)
                 var l = k
-                while (l >= level.minBuildHeight) {
+                while (l >= minBuildHeight) {
                     spiral.y = l
                     if (canPortalReplaceBlock(spiral.mutable())) {
-                        val topY = l
+                        val topBlockY = l
                         var l2 = l
                         val down = Direction.DOWN
-                        while (l2 > level.minBuildHeight && canPortalReplaceBlock(spiral.mutable().move(down))) {
+                        while (l2 > minBuildHeight && canPortalReplaceBlock(spiral.mutable().move(down))) {
                             l2--
                         }
                         if (l2 + 4 <= maxY) {
-                            val j1 = topY - l2
+                            val j1 = topBlockY - l2
                             if (j1 <= 0 || j1 >= 3) {
                                 spiral.y = l2
                                 if (canHostFrame(spiral, mutable, dir, 0)) {
@@ -118,7 +128,7 @@ class DWPortalForcer(private val level: ServerLevel) {
         }
 
         if (bestDist == -1.0) {
-            val minY = level.minBuildHeight + 1
+            val minY = minBuildHeight + 1
             val topLimit = maxY - 9
             if (topLimit < minY) return Optional.empty()
             var blockpos = BlockPos(
@@ -152,9 +162,7 @@ class DWPortalForcer(private val level: ServerLevel) {
             }
         }
 
-        val portalState = DWBlocks.PORTAL.defaultBlockState().setValue(
-            io.github.realgrond.dimensionalworld.common.block.PortalBlock.AXIS, axis
-        )
+        val portalState = DWBlocks.PORTAL.defaultBlockState().setValue(PortalBlock.AXIS, axis)
         for (k2 in 0..1) {
             for (l2 in 0..2) {
                 mutable.setWithOffset(origin, k2 * dir.stepX, l2, k2 * dir.stepZ)
@@ -172,7 +180,7 @@ class DWPortalForcer(private val level: ServerLevel) {
                 val y = origin.y + j2
                 val z = origin.z + l1 * dir.stepZ
                 if (!border.isWithinBounds(x.toDouble(), z.toDouble())) return false
-                if (y < level.minBuildHeight || y > level.maxBuildHeight) return false
+                if (y < minBuildHeight || y > maxBuildHeight) return false
             }
         }
         return true
@@ -196,9 +204,7 @@ class DWPortalForcer(private val level: ServerLevel) {
     }
 
     private fun buildInterior(bottomLeftInner: BlockPos, axis: Direction.Axis): BlockUtil.FoundRectangle {
-        val portal = DWBlocks.PORTAL.defaultBlockState().setValue(
-            io.github.realgrond.dimensionalworld.common.block.PortalBlock.AXIS, axis
-        )
+        val portal = DWBlocks.PORTAL.defaultBlockState().setValue(PortalBlock.AXIS, axis)
         for (iy in 0..2) {
             for (ix in 0..1) {
                 val p = when (axis) {

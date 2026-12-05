@@ -2,12 +2,8 @@
   "type": "minecraft:crafting_shaped",
   "category": "misc",
   "key": {
-    "E": {
-      "item": "minecraft:emerald"
-    },
-    "P": {
-      "item": "minecraft:ender_pearl"
-    }
+    "E": "minecraft:emerald",
+    "P": "minecraft:ender_pearl"
   },
   "pattern": [
     " E ",
