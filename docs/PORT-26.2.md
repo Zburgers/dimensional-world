@@ -162,7 +162,7 @@ Captured by the final client run, in `build/run/clientGameTest/screenshots/`:
 | `0012_13-after-reload.png` | Lit Overworld portal after reopening the save |
 | `0013_14-mining-sky-after-reload.png` | Mining dimension after the reload at clock 18000: the same sunset as 05 and 06 (one bee in view) |
 
-All fourteen were opened and inspected.
+All fourteen were opened and inspected. The files in `build/run/clientGameTest/screenshots/` come from the client run just before the final one, on the same code (`9311ac0`). The final run's screenshots were wiped when the dedicated-server boot recreated `build/run/`. Shots 05, 06, 07, 12 and 14 of the final run were inspected before that and match.
 
 ## Verification log
 
