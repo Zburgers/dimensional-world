@@ -268,7 +268,7 @@ public final class DimensionalWorldClientTests implements FabricClientGameTest {
         String before = world.getServer().computeOnServer(server -> {
             buildLitRing(server.getLevel(MINING), bottomLeft, Direction.Axis.X);
             ServerLevel overworld = server.getLevel(Level.OVERWORLD);
-            return new DWPortalForcer(overworld).findClosestPortalPosition(bottomLeft.atY(s.feet.getY()), overworld.getWorldBorder())
+            return new DWPortalForcer(overworld).findClosestPortalPosition(bottomLeft.atY(s.feet.getY()))
                     .map(BlockPos::toString).orElse(null);
         });
         expect(before == null, "No overworld portal should exist near the lone mining portal, found " + before);
