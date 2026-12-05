@@ -180,6 +180,10 @@ public final class DimensionalWorldClientTests implements FabricClientGameTest {
 
             // 9. The exit side is solid stone up to the logical top: the forced exit must not trap.
             forcedExitInStone(context, world, conn, s);
+
+            // 9b. Water poured against a lit portal flows around it without breaking it, and the
+            // portal models resolve their particle sprite (no missing-texture particles).
+            waterAgainstPortal(context, world, conn, s);
         }
 
         // 10. Persistence: reopen the saved world and confirm both portals and the ring are still there.
@@ -342,6 +346,42 @@ public final class DimensionalWorldClientTests implements FabricClientGameTest {
         context.waitTicks(10);
         conn.waitForChunksRender();
         context.takeScreenshot("12-forced-exit-in-stone");
+    }
+
+    private static void waterAgainstPortal(ClientGameTestContext context, TestSingleplayerContext world, TestServerConnection conn, Scenario s) {
+        BlockPos bottomLeft = s.feet.offset(-400, 0, 0);
+        world.getServer().runOnServer(server ->
+                buildLitRing(server.getLevel(Level.OVERWORLD), bottomLeft, Direction.Axis.X));
+        teleport(context, world, conn, Level.OVERWORLD, new Vec3(bottomLeft.getX() + 3.5, bottomLeft.getY(), bottomLeft.getZ() + 4.5));
+        // A source directly in front of the top interior row: it flows down the front of the opening.
+        BlockPos source = bottomLeft.offset(0, 2, 1);
+        world.getServer().runOnServer(server ->
+                server.getLevel(Level.OVERWORLD).setBlock(source, Blocks.WATER.defaultBlockState(), Block.UPDATE_ALL));
+        context.waitTicks(60);
+        String wet = world.getServer().computeOnServer(server -> {
+            ServerLevel level = server.getLevel(Level.OVERWORLD);
+            if (!level.getFluidState(bottomLeft.offset(0, 0, 1)).is(net.minecraft.tags.FluidTags.WATER)) {
+                return "the water should have reached the floor in front of the opening";
+            }
+            if (!interiorLit(level, bottomLeft)) return "the portal should stay lit with water flowing against it";
+            for (BlockPos p : DWPortalGeometry.INSTANCE.interior(bottomLeft, Direction.Axis.X)) {
+                if (!level.getFluidState(p).isEmpty()) return "portal cell " + p + " holds " + level.getFluidState(p);
+            }
+            return null;
+        });
+        expect(wet == null, "Water against a lit portal: " + wet);
+        String particles = context.computeOnClient(client -> {
+            for (Direction.Axis axis : new Direction.Axis[]{Direction.Axis.X, Direction.Axis.Z}) {
+                BlockState state = DWBlocks.INSTANCE.getPORTAL().defaultBlockState().setValue(PortalBlock.Companion.getAXIS(), axis);
+                String name = client.getModelManager().getBlockStateModelSet().getParticleMaterial(state).sprite().contents().name().toString();
+                if (!name.equals("dimensionalworld:block/portal")) return axis + " portal particle sprite is " + name;
+            }
+            return null;
+        });
+        expect(particles == null, "Portal particle sprite: " + particles);
+        frame(context, conn, bottomLeft, "12b-water-against-portal");
+        world.getServer().runOnServer(server -> server.getLevel(Level.OVERWORLD)
+                .setBlock(source, Blocks.AIR.defaultBlockState(), Block.UPDATE_ALL));
     }
 
     /** Polls a server-side condition once per tick, for up to 200 ticks. */

@@ -8,7 +8,8 @@
     "fabric-gametest": [
       "io.github.realgrond.dimensionalworld.test.DimensionalWorldGameTests",
       "io.github.realgrond.dimensionalworld.test.MiningSkyGameTests",
-      "io.github.realgrond.dimensionalworld.test.PortalShapeGameTests"
+      "io.github.realgrond.dimensionalworld.test.PortalShapeGameTests",
+      "io.github.realgrond.dimensionalworld.test.PortalTravelGameTests"
     ],
     "fabric-client-gametest": ["io.github.realgrond.dimensionalworld.test.DimensionalWorldClientTests"]
   },
