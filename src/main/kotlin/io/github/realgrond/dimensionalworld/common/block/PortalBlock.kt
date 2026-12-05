@@ -180,7 +180,7 @@ class PortalBlock(id: ResourceKey<Block>) : Block(
         rectangle: BlockUtil.FoundRectangle,
         level: ServerLevel,
         post: TeleportTransition.PostTeleportTransition
-    ): TeleportTransition {
+    ): TeleportTransition? {
         val blockstate = entity.level().getBlockState(pos)
         val axis: Direction.Axis
         val offset: Vec3
@@ -211,7 +211,7 @@ class PortalBlock(id: ResourceKey<Block>) : Block(
         yRot: Float,
         xRot: Float,
         post: TeleportTransition.PostTeleportTransition
-    ): TeleportTransition {
+    ): TeleportTransition? {
         val blockpos = rectangle.minCorner
         val blockstate = level.getBlockState(blockpos)
         val rectAxis = blockstate.getOptionalValue(BlockStateProperties.HORIZONTAL_AXIS).orElse(Direction.Axis.X)
@@ -230,6 +230,13 @@ class PortalBlock(id: ResourceKey<Block>) : Block(
             blockpos.z.toDouble() + if (flag) d4 else d2
         )
         val safe = PortalShape.findCollisionFreePosition(targetPos, level, entity, dims)
+        // findCollisionFreePosition returns its input unchanged when nothing fits. Never place the
+        // entity inside blocks: stay at the source portal instead.
+        if (!level.noCollision(entity, dims.makeBoundingBox(safe))) {
+            LOGGER.warn("No collision-free exit for {} at {} in {}; staying at the source portal",
+                entity.type.descriptionId, rectangle.minCorner, level.dimension().identifier())
+            return null
+        }
         // Absolute rotation (empty relatives set), same as the 1.21 DimensionTransition.
         return TeleportTransition(level, safe, vec3, yRot + i, xRot, post)
     }
