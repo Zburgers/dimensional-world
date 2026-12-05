@@ -1,26 +1,31 @@
 package io.github.realgrond.dimensionalworld.common.world
 
+import io.github.realgrond.dimensionalworld.common.Dimensionalworld
 import io.github.realgrond.dimensionalworld.common.block.PortalBlock
 import io.github.realgrond.dimensionalworld.common.registries.DWBlocks
 import io.github.realgrond.dimensionalworld.common.registries.DWPoi
 import net.minecraft.core.BlockPos
 import net.minecraft.core.Direction
 import net.minecraft.core.Vec3i
+import net.minecraft.core.registries.Registries
 import net.minecraft.server.level.ServerLevel
 import net.minecraft.tags.BlockTags
+import net.minecraft.tags.TagKey
 import net.minecraft.util.BlockUtil
 import net.minecraft.util.Mth
+import net.minecraft.util.RandomSource
 import net.minecraft.world.entity.ai.village.poi.PoiManager
 import net.minecraft.world.entity.ai.village.poi.PoiRecord
-import net.minecraft.world.level.BlockGetter
+import net.minecraft.world.level.LevelReader
+import net.minecraft.world.level.block.BaseRailBlock
 import net.minecraft.world.level.block.Block
 import net.minecraft.world.level.block.Blocks
 import net.minecraft.world.level.block.FallingBlock
-import net.minecraft.world.level.block.entity.BlockEntity
+import net.minecraft.world.level.block.SupportType
 import net.minecraft.world.level.block.state.BlockState
+import net.minecraft.world.level.block.state.properties.RailShape
 import net.minecraft.world.level.border.WorldBorder
 import net.minecraft.world.level.levelgen.Heightmap
-import net.minecraft.world.level.material.FluidState
 import java.util.Optional
 
 /**
@@ -33,11 +38,14 @@ import java.util.Optional
  * block it would change before changing any, and commits a plan only if:
  * - the ring is inside [border] and between getMinY() and the logical top;
  * - there is a two-high exit lane in front of or behind the opening;
- * - no edit replaces a block entity, an unbreakable block, a #features_cannot_replace block or
- *   another portal's frame;
+ * - every edit replaces only air, a replaceable block (grass, snow layers, fluids) or a block in
+ *   #dimensionalworld:portal_carvable (natural terrain), and never a block entity, an unbreakable
+ *   block, a #features_cannot_replace block or another portal's frame;
  * - every fluid next to a cleared cell, and every falling block above one, is sealed with a frame;
- * - the caller's [ArrivalCheck] accepts the arrival on the planned blocks.
- * If no plan passes, nothing is changed.
+ * - no block outside the plan would lose support or be replaced by a neighbour shape update;
+ * - the caller's [ArrivalCheck] computes an arrival in the planned world.
+ * The plan is then written and the arrival returned, so a caller never has to undo a build. If no
+ * plan passes, nothing is changed.
  *
  * [border] is the destination level's world border; tests pass a smaller one.
  */
@@ -46,15 +54,17 @@ class DWPortalForcer @JvmOverloads constructor(
     private val border: WorldBorder = level.worldBorder
 ) {
 
-    /** Decides whether entities can arrive in [rectangle] on [axis] when the world looks like [blocks]. */
-    fun interface ArrivalCheck {
-        fun fits(rectangle: BlockUtil.FoundRectangle, axis: Direction.Axis, blocks: BlockGetter): Boolean
-
-        companion object {
-            @JvmField
-            val ANY = ArrivalCheck { _, _, _ -> true }
-        }
+    /**
+     * Where entities arrive in [rectangle] (a portal on [axis]) when the level looks like [world],
+     * or null if they cannot. [world] is the level with the plan's edits applied and the forcer's
+     * border; nothing has been written when this runs.
+     */
+    fun interface ArrivalCheck<T : Any> {
+        fun arrive(rectangle: BlockUtil.FoundRectangle, axis: Direction.Axis, world: LevelReader): T?
     }
+
+    /** A portal that was built, and the arrival its [ArrivalCheck] computed before building it. */
+    class Created<T : Any>(val rectangle: BlockUtil.FoundRectangle, val arrival: T)
 
     private val minY: Int get() = level.getMinY()
 
@@ -99,12 +109,12 @@ class DWPortalForcer @JvmOverloads constructor(
         return Optional.empty()
     }
 
-    @JvmOverloads
-    fun createPortal(
-        base: BlockPos,
-        axis: Direction.Axis,
-        arrival: ArrivalCheck = ArrivalCheck.ANY
-    ): Optional<BlockUtil.FoundRectangle> {
+    /** [createPortal] with no arrival requirement. */
+    fun createPortal(base: BlockPos, axis: Direction.Axis): Optional<BlockUtil.FoundRectangle> =
+        Optional.ofNullable(createPortal(base, axis) { rectangle, _, _ -> rectangle }?.rectangle)
+
+    fun <T : Any> createPortal(base: BlockPos, axis: Direction.Axis, arrival: ArrivalCheck<T>): Created<T>? {
+        if (level.isDebug) return null
         val dir = DWPortalGeometry.along(axis)
         val full = ArrayList<Pair<Double, BlockPos>>()
         val partial = ArrayList<Pair<Double, BlockPos>>()
@@ -149,29 +159,30 @@ class DWPortalForcer @JvmOverloads constructor(
 
         // Free space on both sides: both lanes are already walkable.
         for ((_, origin) in full.sortedBy { it.first }) {
-            plan(origin, axis, emptyMap())?.let { if (commitIfArrives(it, arrival)) return Optional.of(rectangle(origin)) }
+            plan(origin, axis, emptyMap())?.let { p -> commitIfArrives(p, origin, axis, arrival)?.let { return it } }
         }
         // Room for the ring only: use a lane that exists, or clear one.
         for ((_, origin) in partial.sortedBy { it.first }) {
             for (lane in laneOptions(origin, axis)) {
-                plan(origin, axis, lane)?.let { if (commitIfArrives(it, arrival)) return Optional.of(rectangle(origin)) }
+                plan(origin, axis, lane)?.let { p -> commitIfArrives(p, origin, axis, arrival)?.let { return it } }
             }
         }
         // No site: a vanilla-style pocket.
         for (origin in fallbackSites(base, axis)) {
-            plan(origin, axis, pocket(origin, axis))?.let { if (commitIfArrives(it, arrival)) return Optional.of(rectangle(origin)) }
+            plan(origin, axis, pocket(origin, axis))?.let { p -> commitIfArrives(p, origin, axis, arrival)?.let { return it } }
         }
-        return Optional.empty()
+        return null
     }
 
-    /** Every block change one site needs, in commit order. */
-    private class Plan(val edits: LinkedHashMap<BlockPos, Edit>)
+    /** Every block change one site needs, in commit order, and the level as it would look after them. */
+    private class Plan(val edits: LinkedHashMap<BlockPos, Edit>, val world: PlannedLevel)
 
     private class Edit(val state: BlockState, val flags: Int)
 
     /**
      * Plans [origin]: seals, then [clearing] (lane or pocket cells), then the ring, then the
-     * opening. Null if any edit is out of bounds or would replace a protected block.
+     * opening. Null if any edit is out of bounds or may not replace the block there, or if a block
+     * next to an edit would not survive it.
      */
     private fun plan(origin: BlockPos, axis: Direction.Axis, clearing: Map<BlockPos, BlockState>): Plan? {
         val body = LinkedHashMap<BlockPos, Edit>()
@@ -206,36 +217,86 @@ class DWPortalForcer @JvmOverloads constructor(
 
         val edits = LinkedHashMap<BlockPos, Edit>(seals)
         edits.putAll(body)
-        for ((p, edit) in edits) {
-            if (!mayReplace(p, edit.state)) return null
-        }
-        return Plan(edits)
+        if (!canApply(edits)) return null
+        return Plan(edits, PlannedLevel(level, edits.mapValues { it.value.state }, border))
     }
 
-    private fun commitIfArrives(plan: Plan, arrival: ArrivalCheck): Boolean {
-        val portalCell = plan.edits.entries.first { it.value.state.`is`(DWBlocks.PORTAL) }
-        val axis = portalCell.value.state.getValue(PortalBlock.AXIS)
-        val bottomLeft = plan.edits.entries.filter { it.value.state.`is`(DWBlocks.PORTAL) }
-            .map { it.key }
-            .minWith(Comparator.comparingInt<BlockPos> { it.y }.thenComparingInt { it.x }.thenComparingInt { it.z })
-        if (!arrival.fits(rectangle(bottomLeft), axis, PlannedBlocks(level, plan.edits))) return false
-        for ((p, edit) in plan.edits) level.setBlock(p, edit.state, edit.flags)
-        return true
+    private fun canApply(edits: Map<BlockPos, Edit>): Boolean {
+        return edits.all { (pos, edit) -> mayReplace(pos, edit.state) } && neighboursSurvive(edits)
     }
 
     /**
-     * True if [p] may become [target]: inside the border and the build height, and the block there
-     * is not a block entity, unbreakable, in #features_cannot_replace, or another ring's frame.
+     * Computes the arrival on the planned world; if there is one, writes the plan and returns it.
+     * Every check (bounds, replaceable blocks, neighbours, arrival) has passed before the first
+     * block is written, so nothing after this can cancel the travel.
+     */
+    private fun <T : Any> commitIfArrives(plan: Plan, origin: BlockPos, axis: Direction.Axis, arrival: ArrivalCheck<T>): Created<T>? {
+        val rectangle = rectangle(origin)
+        val arrived = arrival.arrive(rectangle, axis, plan.world) ?: return null
+        // Loading saved entities can run server tasks. Recheck the edits against the live world.
+        if (!canApply(plan.edits)) return null
+        for ((p, edit) in plan.edits) level.setBlock(p, edit.state, edit.flags)
+        return Created(rectangle, arrived)
+    }
+
+    /**
+     * True if [p] may become [target]: inside the border and the build height, the block there is
+     * not a block entity, unbreakable, in #features_cannot_replace, or another ring's frame, and it
+     * is air, replaceable (grass, snow layers, fluids) or natural terrain in
+     * #dimensionalworld:portal_carvable.
      */
     private fun mayReplace(p: BlockPos, target: BlockState): Boolean {
-        if (p.y < minY || p.y > level.getMaxY() || !blockInBorder(p)) return false
+        if (!inBounds(p)) return false
         val current = level.getBlockState(p)
         if (current == target) return true
         if (current.hasBlockEntity()) return false
         if (current.getDestroySpeed(level, p) < 0) return false
         if (current.`is`(BlockTags.FEATURES_CANNOT_REPLACE)) return false
-        if (current.`is`(DWBlocks.PORTAL_FRAME) && !target.`is`(DWBlocks.PORTAL_FRAME)) return false
+        if (current.`is`(DWBlocks.PORTAL_FRAME) || current.`is`(DWBlocks.PORTAL)) return false
+        return current.isAir || current.canBeReplaced() || current.`is`(PORTAL_CARVABLE)
+    }
+
+    /**
+     * True if every block next to an edit (and not itself edited) keeps its support and its block
+     * after the edits: it can still survive where it could before, and the shape update its edited
+     * neighbour sends it would not turn it into another block (a wall sign or torch losing its wall,
+     * a bed or door losing its other half).
+     */
+    private fun neighboursSurvive(edits: Map<BlockPos, Edit>): Boolean {
+        val random = RandomSource.create(0L)
+        val applied = HashMap<BlockPos, BlockState>()
+        val world = PlannedLevel(level, applied, border)
+        for ((p, edit) in edits) {
+            if (level.getBlockState(p) == edit.state) continue
+            // Check in commit order, since a block can lose support before a later edit adds it back.
+            applied[p] = edit.state
+            for (d in Direction.entries) {
+                val n = p.relative(d)
+                if (n in edits) continue
+                val st = level.getBlockState(n)
+                if (st.isAir) continue
+                if (st.canSurvive(level, n) && !st.canSurvive(world, n)) return false
+                val rail = st.block as? BaseRailBlock
+                if (rail != null && losesSlopeSupport(st.getValue(rail.shapeProperty), d.opposite, world, p)) return false
+                val updated = st.updateShape(world, PlannedLevel.NoTicks, n, d.opposite, p, edit.state, random)
+                if (!updated.`is`(st.block)) return false
+            }
+        }
         return true
+    }
+
+    // BaseRailBlock checks the high end of an ascending rail in neighborChanged, separately
+    // from the floor support checked by canSurvive.
+    private fun losesSlopeSupport(shape: RailShape, direction: Direction, world: PlannedLevel, pos: BlockPos): Boolean {
+        val support = when (shape) {
+            RailShape.ASCENDING_EAST -> Direction.EAST
+            RailShape.ASCENDING_WEST -> Direction.WEST
+            RailShape.ASCENDING_NORTH -> Direction.NORTH
+            RailShape.ASCENDING_SOUTH -> Direction.SOUTH
+            else -> return false
+        }
+        return direction == support &&
+            !world.getBlockState(pos).isFaceSturdy(world, pos, Direction.UP, SupportType.RIGID)
     }
 
     /**
@@ -337,20 +398,15 @@ class DWPortalForcer @JvmOverloads constructor(
         return true
     }
 
-    /** The level as it would look after a plan's edits, without changing it. */
-    private class PlannedBlocks(private val level: ServerLevel, private val edits: Map<BlockPos, Edit>) : BlockGetter {
-        override fun getBlockEntity(pos: BlockPos): BlockEntity? = if (pos in edits) null else level.getBlockEntity(pos)
-        override fun getBlockState(pos: BlockPos): BlockState = edits[pos]?.state ?: level.getBlockState(pos)
-        override fun getFluidState(pos: BlockPos): FluidState = getBlockState(pos).fluidState
-        override fun getHeight(): Int = level.height
-        override fun getMinY(): Int = level.minY
-    }
-
     companion object {
         /** The original's 128-block search, as a square like its spiral. */
         const val SEARCH_RADIUS = 128
         private const val INTERIOR_FLAGS = Block.UPDATE_CLIENTS or Block.UPDATE_KNOWN_SHAPE
         private val SIDES = intArrayOf(-1, 1)
+
+        /** Natural terrain a forced exit may carve; see data/dimensionalworld/tags/block/portal_carvable.json. */
+        @JvmField
+        val PORTAL_CARVABLE: TagKey<Block> = TagKey.create(Registries.BLOCK, Dimensionalworld.rl("portal_carvable"))
         private val FRAME: BlockState get() = DWBlocks.PORTAL_FRAME.defaultBlockState()
         private val AIR: BlockState get() = Blocks.AIR.defaultBlockState()
     }

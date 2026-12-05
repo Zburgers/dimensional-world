@@ -6,7 +6,28 @@ import io.github.realgrond.dimensionalworld.common.registries.DWPoi;
 import io.github.realgrond.dimensionalworld.common.world.DWPortalForcer;
 import io.github.realgrond.dimensionalworld.common.world.DWPortalGeometry;
 import io.github.realgrond.dimensionalworld.common.world.DWTravel;
+import com.mojang.serialization.Codec;
+import com.mojang.serialization.DynamicOps;
+import io.github.realgrond.dimensionalworld.common.world.DWPoiIndex;
+import io.github.realgrond.dimensionalworld.common.world.PlannedLevel;
 import net.fabricmc.fabric.api.gametest.v1.GameTest;
+import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.nbt.CompoundTag;
+import net.minecraft.nbt.NbtOps;
+import net.minecraft.nbt.Tag;
+import net.minecraft.network.chat.Component;
+import net.minecraft.util.Mth;
+import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.EntitySpawnReason;
+import net.minecraft.world.entity.ai.village.poi.PoiRecord;
+import net.minecraft.world.entity.ai.village.poi.PoiSection;
+import net.minecraft.world.entity.vehicle.boat.Boat;
+import net.minecraft.world.level.Level;
+import net.minecraft.world.level.block.BedBlock;
+import net.minecraft.world.level.block.WallSignBlock;
+import net.minecraft.world.level.block.entity.SignBlockEntity;
+import net.minecraft.world.level.block.entity.SignText;
+import net.minecraft.world.level.block.state.properties.BedPart;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.core.SectionPos;
@@ -25,7 +46,6 @@ import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.entity.BarrelBlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.border.WorldBorder;
-import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.portal.TeleportTransition;
 import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
@@ -43,7 +63,10 @@ import java.util.Optional;
  *   cancelled travel changes nothing (finding 2);
  * - portal cells resist fluids, and fluids next to a cleared cell are sealed (finding 3);
  * - existing exits come from the POI index, including portals missing from stored POI data (finding 4);
- * - the whole riding group must fit the exit (finding 5).
+ * - the whole riding group must fit the exit (finding 5);
+ * - round 3: a new exit's arrival (entity collisions included) is checked before any block is
+ *   written; passengers are checked on their seats after a 90-degree turn; carving keeps signs,
+ *   beds and other blocks that depend on the carved terrain.
  *
  * The GameTest server has no Dimensional World dimension, so travel targets the test level, far from
  * the test structures (each test uses its own area, more than 128 blocks from any other), with an
@@ -291,37 +314,37 @@ public final class PortalTravelGameTests {
         });
     }
 
+    /**
+     * Sections are saved with the DW index marker; a section read without it (saved before this
+     * port, or before the DW POI type existed) is treated as invalid, so vanilla rescans it from the
+     * chunk's blocks before trusting it. Existing records are kept. The cold-save lookup this
+     * enables is exercised end to end by the client test (step 10).
+     */
     @GameTest
-    public void poiHealIndexesPortalsMissingFromStoredData(GameTestHelper helper) {
+    public void poiSectionsWithoutDwMarkerAreRescanned(GameTestHelper helper) {
         ServerLevel level = helper.getLevel();
-        // Mid-chunk and mid-section, so all six cells are in one section.
-        BlockPos exit = new BlockPos(51_000 + 4, GROUND, 51_000 + 4);
-        // Keep the chunk loaded: reloading it from disk would run the same section check (and the
-        // heal) before this test calls it.
-        int cx = SectionPos.blockToSectionCoord(exit.getX());
-        int cz = SectionPos.blockToSectionCoord(exit.getZ());
-        level.setChunkForced(cx, cz, true);
-        buildLitPortal(helper, level, exit, X);
-        // Block changes reach the POI index through a queued server task: look up a few ticks later.
-        helper.runAfterDelay(POI_DELAY, () -> {
-            PoiManager poi = level.getPoiManager();
-            DWPortalForcer forcer = new DWPortalForcer(level);
+        DynamicOps<Tag> ops = level.registryAccess().createSerializationContext(NbtOps.INSTANCE);
+        Codec<PoiSection.Packed> codec = PoiSection.Packed.CODEC;
+        PoiRecord.Packed record = new PoiRecord.Packed(new BlockPos(1, 2, 3),
+                BuiltInRegistries.POINT_OF_INTEREST_TYPE.getOrThrow(DWPoi.INSTANCE.getPORTAL_KEY()), 0);
 
-            // A section stored as valid without DW records, like one saved before the DW POI type existed.
-            for (BlockPos p : DWPortalGeometry.INSTANCE.interior(exit, X)) poi.remove(p);
-            List<BlockPos> stale = forcer.findPortalsNear(exit);
-            helper.assertTrue(stale.isEmpty(), "Precondition: removed records should not be found, found " + stale);
+        CompoundTag saved = (CompoundTag) codec.encodeStart(ops, new PoiSection.Packed(true, List.of(record))).getOrThrow();
+        helper.assertTrue(saved.getIntOr(DWPoiIndex.MARKER, 0) == DWPoiIndex.VERSION && saved.getBooleanOr("Valid", false),
+                "A saved section should carry the DW marker and stay valid, got " + saved);
+        PoiSection.Packed marked = codec.parse(ops, saved).getOrThrow();
+        helper.assertTrue(marked.isValid() && marked.records().size() == 1, "A marked valid section should load as valid, got " + marked);
 
-            // What vanilla runs when the section is read from disk.
-            LevelChunk chunk = level.getChunkAt(exit);
-            poi.checkConsistencyWithBlocks(SectionPos.of(exit), chunk.getSection(chunk.getSectionIndex(exit.getY())));
-            List<BlockPos> found = forcer.findPortalsNear(exit);
-            for (BlockPos p : DWPortalGeometry.INSTANCE.interior(exit, X)) {
-                helper.assertTrue(found.contains(p), "Portal cell " + p + " should be indexed again after the section check, found " + found);
-            }
-            level.setChunkForced(cx, cz, false);
-            helper.succeed();
-        });
+        CompoundTag legacy = saved.copy();
+        legacy.remove(DWPoiIndex.MARKER);
+        PoiSection.Packed unmarked = codec.parse(ops, legacy).getOrThrow();
+        helper.assertTrue(!unmarked.isValid(), "A valid section without the marker should load as invalid (rescanned)");
+        helper.assertTrue(unmarked.records().size() == 1 && unmarked.records().get(0).pos().equals(record.pos()),
+                "Records of an unmarked section should be kept, got " + unmarked.records());
+
+        CompoundTag invalid = saved.copy();
+        invalid.putBoolean("Valid", false);
+        helper.assertTrue(!codec.parse(ops, invalid).getOrThrow().isValid(), "A section saved as invalid should stay invalid");
+        helper.succeed();
     }
 
     // ----------------------------------------------------------- finding 5: riding groups
@@ -378,6 +401,210 @@ public final class PortalTravelGameTests {
                     "The rider's arrival box " + riderBox + " should be free and inside the border");
             helper.succeed();
         });
+    }
+
+    // ------------------------------------------ round 3: arrival checked before building
+
+    /**
+     * Only two forced-exit sites per axis fit this border, and a boat lies across both arrival
+     * spots, so an iron golem (too tall to stand on the boat in a 3-high opening) fits none of
+     * them. The arrival is computed on the planned world before building: travel is declined and
+     * nothing is written. Without the boat the same travel builds an exit.
+     */
+    @GameTest
+    public void entityInArrivalBoxDeclinesTravelWithoutEdits(GameTestHelper helper) {
+        ServerLevel level = helper.getLevel();
+        BlockPos corner = new BlockPos(54_000, 40, 54_000);
+        BlockPos base = corner.offset(2, 0, 2);
+        fillStone(level, base);
+        // Blocks from corner to corner + 3 on both horizontal axes are inside: one ring position
+        // along the axis, two pocket positions across it.
+        WorldBorder border = new WorldBorder();
+        border.setCenter(corner.getX() + 2.0, corner.getZ() + 2.0);
+        border.setSize(4.0);
+        int cx = SectionPos.blockToSectionCoord(base.getX());
+        int cz = SectionPos.blockToSectionCoord(base.getZ());
+        level.setChunkForced(cx, cz, true);
+        try {
+            IronGolem golem = helper.spawnWithNoFreeWill(EntityTypes.IRON_GOLEM, new BlockPos(1, 2, 1));
+            BlockPos origin = helper.absolutePos(new BlockPos(1, 2, 1));
+            Boat boat = EntityTypes.OAK_BOAT.create(level, EntitySpawnReason.COMMAND);
+            helper.assertTrue(boat != null, "Precondition: a boat should be created");
+            boat.setNoGravity(true);
+            boat.snapTo(base.getX(), base.getY(), base.getZ(), 0.0F, 0.0F);
+            helper.assertTrue(level.addFreshEntity(boat), "Precondition: the boat should be added");
+            helper.assertTrue(!level.getEntityCollisions(golem, boat.getBoundingBox()).isEmpty(),
+                    "Precondition: the boat should be a collision for the golem");
+
+            Map<BlockPos, BlockState> before = snapshot(level, base.offset(-8, -4, -8), base.offset(8, 8, 8));
+            TeleportTransition t = DWTravel.findExit(level, border, golem, origin, base);
+            helper.assertTrue(t == null, "A boat in every arrival box should decline travel, got " + describe(t));
+            assertUnchanged(helper, level, before, "declining travel blocked by an entity");
+
+            boat.discard();
+            TeleportTransition clear = DWTravel.findExit(level, border, golem, origin, base);
+            helper.assertTrue(clear != null, "Without the boat the golem should get a new exit");
+            AABB box = golem.getDimensions(golem.getPose()).makeBoundingBox(clear.position());
+            helper.assertTrue(level.noCollision(golem, box) && border.isWithinBounds(box),
+                    "The golem's arrival box " + box + " should be free and inside the border");
+            helper.assertTrue(level.getBlockState(BlockPos.containing(clear.position())).is(DWBlocks.INSTANCE.getPORTAL()),
+                    "The golem should arrive in the new portal, got " + clear.position());
+        } finally {
+            level.setChunkForced(cx, cz, false);
+        }
+        helper.succeed();
+    }
+
+    /**
+     * A two-seat boat travels from an X-axis portal in the overworld to a Z-axis exit in the
+     * Nether, so it turns 90 degrees and its rear seat swings sideways into the exit's lane.
+     * With the lane blocked at seat height the exit is refused, although the passengers' current
+     * offsets (what the round-2 check looked at) fit; with the lane free the real cross-dimension
+     * trip ends with everyone seated and nobody inside a block.
+     */
+    @GameTest(maxTicks = 200)
+    public void rotatedExitSeatsBoatPassengersOutsideBlocks(GameTestHelper helper) {
+        ServerLevel level = helper.getLevel();
+        ServerLevel nether = level.getServer().getLevel(Level.NETHER);
+        helper.assertTrue(nether != null, "Precondition: the GameTest server should have a Nether");
+        BlockPos source = new BlockPos(55_000, GROUND, 55_000);
+        buildLitPortal(helper, level, source, X);
+
+        // A stone room in the Nether around a lit Z-axis exit with three-high lanes on both sides.
+        BlockPos exit = new BlockPos(55_000, 70, 55_000);
+        int cx = SectionPos.blockToSectionCoord(exit.getX());
+        int cz = SectionPos.blockToSectionCoord(exit.getZ());
+        nether.setChunkForced(cx, cz, true);
+        BlockState stone = Blocks.STONE.defaultBlockState();
+        for (BlockPos p : BlockPos.betweenClosed(exit.offset(-4, -2, -4), exit.offset(4, 6, 5))) {
+            nether.setBlock(p, stone, Block.UPDATE_CLIENTS | Block.UPDATE_KNOWN_SHAPE);
+        }
+        buildLitPortal(helper, nether, exit, Z);
+        for (BlockPos cell : pocketAir(exit, Z)) nether.setBlock(cell, Blocks.AIR.defaultBlockState(), Block.UPDATE_ALL);
+        // The rear seat of a boat facing west is east of it.
+        List<BlockPos> rearLane = new ArrayList<>();
+        for (int a = 0; a < DWPortalGeometry.WIDTH; a++) {
+            rearLane.add(exit.relative(DWPortalGeometry.INSTANCE.along(Z), a).east().above(2));
+        }
+
+        Entity[] arrived = new Entity[1];
+        // Block changes reach the POI index through a queued server task: look up a few ticks later.
+        // Spawning, checks and the trip all run in this one tick, before the boat can tick in the
+        // source portal.
+        helper.runAfterDelay(POI_DELAY, () -> {
+            Boat boat = EntityTypes.OAK_BOAT.create(level, EntitySpawnReason.COMMAND);
+            helper.assertTrue(boat != null, "Precondition: a boat should be created");
+            boat.setNoGravity(true);
+            boat.snapTo(source.getX() + 1.0, source.getY() + 0.65, source.getZ() + 0.5, 0.0F, 0.0F);
+            helper.assertTrue(level.addFreshEntity(boat), "Precondition: the boat should be added");
+            Zombie front = helper.spawnWithNoFreeWill(EntityTypes.ZOMBIE, new BlockPos(1, 2, 1));
+            Zombie rear = helper.spawnWithNoFreeWill(EntityTypes.ZOMBIE, new BlockPos(1, 2, 1));
+            helper.assertTrue(front.startRiding(boat, true, false) && rear.startRiding(boat, true, false),
+                    "Precondition: both zombies should ride the boat");
+            boat.positionRider(front);
+            boat.positionRider(rear);
+
+            Vec3 offset = boat.getRelativePortalPosition(X, new BlockUtil.FoundRectangle(source, DWPortalGeometry.WIDTH, DWPortalGeometry.HEIGHT));
+            BlockUtil.FoundRectangle exitRect = new BlockUtil.FoundRectangle(exit, DWPortalGeometry.WIDTH, DWPortalGeometry.HEIGHT);
+            WorldBorder border = nether.getWorldBorder();
+            PlannedLevel asIs = new PlannedLevel(nether, Map.of(), border);
+            Vec3 center = new Vec3(exit.getX() + 0.5 + offset.z, exit.getY() + 0.65, exit.getZ() + 1.0);
+
+            for (BlockPos p : rearLane) nether.setBlock(p, stone, Block.UPDATE_CLIENTS | Block.UPDATE_KNOWN_SHAPE);
+            helper.assertTrue(DWTravel.groupFits(asIs, border, boat, center, 0),
+                    "Precondition: without the turn (the passengers' current offsets) the group fits the exit");
+            helper.assertTrue(!DWTravel.groupFits(asIs, border, boat, center, 90),
+                    "With the turn the rear passenger's seat is inside the blocked lane");
+            helper.assertTrue(DWTravel.arrival(asIs, border, exitRect, Z, X, offset, boat) == null,
+                    "The exit with a blocked rear lane should be refused");
+
+            for (BlockPos p : rearLane) nether.setBlock(p, Blocks.AIR.defaultBlockState(), Block.UPDATE_ALL);
+            TeleportTransition t = DWTravel.findExit(nether, border, boat, source, exit);
+            helper.assertTrue(t != null && inOpening(t.position(), exit, Z),
+                    "With the lane free the Z-axis exit at " + exit + " should be used, got " + describe(t));
+            helper.assertTrue(Mth.equal(t.yRot(), boat.getYRot() + 90.0F), "The boat should turn 90 degrees, got yaw " + t.yRot());
+            arrived[0] = boat.teleport(t);
+            helper.assertTrue(arrived[0] != null && arrived[0].level() == nether, "The boat should arrive in the Nether");
+        });
+        // Passengers are re-seated when their vehicle ticks in the new dimension.
+        helper.runAfterDelay(POI_DELAY + 5, () -> {
+            try {
+                Entity boat = arrived[0];
+                List<Entity> passengers = boat.getPassengers();
+                helper.assertTrue(passengers.size() == 2, "Both zombies should ride the boat after the trip, got " + passengers);
+                helper.assertTrue(passengers.get(1).getBoundingBox().maxX > exit.getX() + 1.1,
+                        "The rear zombie should sit in the east lane after the turn, at " + passengers.get(1).position());
+                helper.assertTrue(boat.level() == nether && nether.noBlockCollision(boat, boat.getBoundingBox()),
+                        "The boat should not be inside a block, box " + boat.getBoundingBox());
+                for (Entity e : passengers) {
+                    AABB box = e.getBoundingBox();
+                    helper.assertTrue(e.level() == nether && nether.noBlockCollision(e, box),
+                            e.getType().getDescriptionId() + " should not be inside a block, box " + box);
+                }
+                boat.getSelfAndPassengers().toList().forEach(Entity::discard);
+            } finally {
+                nether.setChunkForced(cx, cz, false);
+            }
+            helper.succeed();
+        });
+    }
+
+    // -------------------------------------- round 3: carving keeps blocks that depend on terrain
+
+    /** A sign hanging on stone the first fallback pocket would carve: that site is skipped. */
+    @GameTest(maxTicks = 400)
+    public void forcedExitKeepsWallSign(GameTestHelper helper) {
+        ServerLevel level = helper.getLevel();
+        BlockPos base = new BlockPos(56_000, 40, 56_000);
+        fillStone(level, base);
+        Direction along = DWPortalGeometry.INSTANCE.along(X);
+        Direction side = along.getClockWise();
+        BlockPos firstSite = base.relative(along.getOpposite());
+        BlockPos wall = firstSite.relative(side, 1).above();
+        BlockPos signPos = wall.relative(side);
+        helper.assertTrue(pocketAir(firstSite, X).contains(wall), "Precondition: the sign's wall is in the first site's pocket");
+        BlockState sign = Blocks.OAK_WALL_SIGN.defaultBlockState().setValue(WallSignBlock.FACING, side);
+        level.setBlock(signPos, sign, Block.UPDATE_CLIENTS | Block.UPDATE_KNOWN_SHAPE);
+        ((SignBlockEntity) level.getBlockEntity(signPos)).setText(new SignText().setMessage(0, Component.literal("keep me")), true);
+
+        Optional<BlockUtil.FoundRectangle> created = new DWPortalForcer(level).createPortal(base, X);
+        helper.assertTrue(created.isPresent(), "Another fallback site should be used");
+        helper.assertTrue(!created.get().minCorner.equals(firstSite), "The site that would carve the sign's wall should be skipped");
+        assertLitWithLanes(helper, level, created.get().minCorner, X, -1, 1);
+        helper.assertTrue(level.getBlockState(signPos) == sign && level.getBlockState(wall).is(Blocks.STONE),
+                "The sign at " + signPos + " and its wall should be untouched, got " + level.getBlockState(signPos));
+        helper.assertTrue(level.getBlockEntity(signPos) instanceof SignBlockEntity be
+                        && be.getFrontText().getMessage(0, false).getString().equals("keep me"),
+                "The sign's text should be intact");
+        helper.succeed();
+    }
+
+    /** A bed with one half in the first fallback pocket: that site is skipped and the bed stays whole. */
+    @GameTest(maxTicks = 400)
+    public void forcedExitKeepsBed(GameTestHelper helper) {
+        ServerLevel level = helper.getLevel();
+        BlockPos base = new BlockPos(57_000, 40, 57_000);
+        fillStone(level, base);
+        Direction along = DWPortalGeometry.INSTANCE.along(X);
+        Direction side = along.getClockWise();
+        BlockPos firstSite = base.relative(along.getOpposite());
+        BlockPos foot = firstSite.relative(side, 1);
+        BlockPos head = foot.relative(side);
+        helper.assertTrue(pocketAir(firstSite, X).contains(foot) && !pocketAir(firstSite, X).contains(head),
+                "Precondition: only the bed's foot is in the first site's pocket");
+        BlockState bed = Blocks.BED.red().defaultBlockState().setValue(BedBlock.FACING, side);
+        BlockState headState = bed.setValue(BedBlock.PART, BedPart.HEAD);
+        BlockState footState = bed.setValue(BedBlock.PART, BedPart.FOOT);
+        level.setBlock(head, headState, Block.UPDATE_CLIENTS | Block.UPDATE_KNOWN_SHAPE);
+        level.setBlock(foot, footState, Block.UPDATE_CLIENTS | Block.UPDATE_KNOWN_SHAPE);
+
+        Optional<BlockUtil.FoundRectangle> created = new DWPortalForcer(level).createPortal(base, X);
+        helper.assertTrue(created.isPresent(), "Another fallback site should be used");
+        helper.assertTrue(!created.get().minCorner.equals(firstSite), "The site whose pocket holds the bed's foot should be skipped");
+        assertLitWithLanes(helper, level, created.get().minCorner, X, -1, 1);
+        helper.assertTrue(level.getBlockState(foot) == footState && level.getBlockState(head) == headState,
+                "Both bed halves should be untouched, got " + level.getBlockState(foot) + " and " + level.getBlockState(head));
+        helper.succeed();
     }
 
     // ------------------------------------------------------------------------------ helpers

@@ -58,3 +58,7 @@ fabricApi {
         eula = true
     }
 }
+
+tasks.named('jar') {
+    from('LICENSE')
+}

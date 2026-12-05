@@ -122,6 +122,7 @@ class PortalBlock(id: ResourceKey<Block>) : Block(
         // Toggle between our dimension and the Overworld
         val targetKey = if (dim == DWDimensions.DIMENSION_KEY) Level.OVERWORLD else DWDimensions.DIMENSION_KEY
         val target = level.server.getLevel(targetKey) ?: return null
+        if (target.isDebug || !level.isAllowedToEnterPortal(target) || !entity.canTeleport(level, target)) return null
 
         val worldBorder: WorldBorder = target.worldBorder
         val scale = DimensionType.getTeleportationScale(level.dimensionType(), target.dimensionType())

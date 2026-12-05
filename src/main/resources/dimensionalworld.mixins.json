@@ -3,7 +3,9 @@
   "package": "io.github.realgrond.dimensionalworld.mixin",
   "compatibilityLevel": "JAVA_25",
   "mixins": [
-    "PoiManagerMixin"
+    "EntityTeleportMixin",
+    "PoiSectionPackedMixin",
+    "ServerLevelAccessor"
   ],
   "injectors": {
     "defaultRequire": 1

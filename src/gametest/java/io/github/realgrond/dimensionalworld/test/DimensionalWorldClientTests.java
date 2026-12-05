@@ -5,7 +5,9 @@ import io.github.realgrond.dimensionalworld.common.registries.DWBlocks;
 import io.github.realgrond.dimensionalworld.common.registries.DWDimensions;
 import io.github.realgrond.dimensionalworld.common.registries.DWItems;
 import io.github.realgrond.dimensionalworld.common.world.DWPortalForcer;
+import io.github.realgrond.dimensionalworld.common.world.DWPoiIndex;
 import io.github.realgrond.dimensionalworld.common.world.DWPortalGeometry;
+import io.github.realgrond.dimensionalworld.common.world.DWTravel;
 import net.fabricmc.fabric.api.client.gametest.v1.FabricClientGameTest;
 import net.fabricmc.fabric.api.client.gametest.v1.context.ClientGameTestContext;
 import net.fabricmc.fabric.api.client.gametest.v1.context.TestServerConnection;
@@ -14,6 +16,9 @@ import net.fabricmc.fabric.api.client.gametest.v1.world.TestWorldSave;
 import net.minecraft.client.Minecraft;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
+import net.minecraft.core.SectionPos;
+import net.minecraft.nbt.CompoundTag;
+import net.minecraft.nbt.ListTag;
 import net.minecraft.network.chat.Component;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.level.ServerLevel;
@@ -24,18 +29,29 @@ import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EntitySpawnReason;
 import net.minecraft.world.entity.EntityTypes;
 import net.minecraft.world.entity.animal.pig.Pig;
+import net.minecraft.world.entity.monster.zombie.Zombie;
+import net.minecraft.world.entity.vehicle.boat.Boat;
 import net.minecraft.world.inventory.ContainerLevelAccess;
 import net.minecraft.world.inventory.CraftingMenu;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
+import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.border.WorldBorder;
+import net.minecraft.world.level.chunk.storage.RegionFileStorage;
+import net.minecraft.world.level.chunk.storage.RegionStorageInfo;
+import net.minecraft.world.level.dimension.DimensionType;
+import net.minecraft.world.level.portal.TeleportTransition;
 import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.phys.Vec3;
 
+import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
@@ -60,6 +76,10 @@ public final class DimensionalWorldClientTests implements FabricClientGameTest {
         BlockPos feet;       // player's feet block on the test pad
         BlockPos origin;     // bottom-left interior cell of the frame (X axis)
         BlockPos minePortal; // a portal block in the mining dimension, the return entry point
+        BlockPos lonePortal; // bottom-left interior cell of the lone mining portal (X axis, step 8)
+        int miningMinSection, miningMaxSection;
+        BlockPos coldBoatExit;
+        UUID parkedBoat;
     }
 
     private record Placement(BlockPos target, BlockPos neighbor, Direction face) {}
@@ -184,12 +204,36 @@ public final class DimensionalWorldClientTests implements FabricClientGameTest {
             // 9b. Water poured against a lit portal flows around it without breaking it, and the
             // portal models resolve their particle sprite (no missing-texture particles).
             waterAgainstPortal(context, world, conn, s);
+            rotatedBoatTrip(context, world, conn, s);
         }
+
+        // 10a. A cold save whose stored POI data does not list the lone mining portal, as saved
+        // before this port: every section of its chunk is stored as valid with no records and no
+        // DW marker, so vanilla alone would not load the chunk and would build a duplicate exit.
+        forgetPortalInStoredPoi(save, s);
 
         // 10. Persistence: reopen the saved world and confirm both portals and the ring are still there.
         try (TestSingleplayerContext reopened = save.open()) {
             context.waitFor(client -> client.player != null && client.level != null);
             TestServerConnection conn = reopened.getConnection();
+            // 10a. The exit lookup from the cold save still finds the lone mining portal.
+            String cold = reopened.getServer().computeOnServer(server -> {
+                ServerLevel overworld = server.getLevel(Level.OVERWORLD);
+                ServerLevel mining = server.getLevel(MINING);
+                ChunkPos chunk = ChunkPos.containing(s.lonePortal);
+                if (mining.getChunkSource().hasChunk(chunk.x(), chunk.z())) {
+                    return "precondition: the lone portal's chunk " + chunk + " should not be loaded before the lookup";
+                }
+                Pig pig = EntityTypes.PIG.create(overworld, EntitySpawnReason.COMMAND);
+                pig.snapTo(s.origin.getX() + 1.0, s.origin.getY(), s.origin.getZ() + 0.5, 0.0F, 0.0F);
+                TeleportTransition t = DWTravel.findExit(mining, mining.getWorldBorder(), pig, s.origin, s.lonePortal);
+                if (t == null) return "no exit found or built";
+                BlockPos at = BlockPos.containing(t.position());
+                return DWPortalGeometry.INSTANCE.interior(s.lonePortal, Direction.Axis.X).contains(at)
+                        ? null : "exit at " + at + " instead of the existing portal at " + s.lonePortal + " (duplicate built)";
+            });
+            expect(cold == null, "Cold-save lookup: " + cold);
+            checkColdBoat(reopened, s);
             Boolean persisted = reopened.getServer().computeOnServer(server -> {
                 ServerLevel overworld = server.getLevel(Level.OVERWORLD);
                 ServerLevel mining = server.getLevel(MINING);
@@ -268,9 +312,14 @@ public final class DimensionalWorldClientTests implements FabricClientGameTest {
     }
 
     private static void loneMiningPortal(ClientGameTestContext context, TestSingleplayerContext world, TestServerConnection conn, Scenario s) {
-        BlockPos bottomLeft = new BlockPos(s.feet.getX(), 53, s.feet.getZ() + 800);
+        int x = SectionPos.sectionToBlockCoord(SectionPos.blockToSectionCoord(s.feet.getX())) + 8;
+        BlockPos bottomLeft = new BlockPos(x, 53, s.feet.getZ() + 800);
+        s.lonePortal = bottomLeft;
         String before = world.getServer().computeOnServer(server -> {
-            buildLitRing(server.getLevel(MINING), bottomLeft, Direction.Axis.X);
+            ServerLevel mining = server.getLevel(MINING);
+            s.miningMinSection = mining.getMinSectionY();
+            s.miningMaxSection = mining.getMaxSectionY();
+            buildLitRing(mining, bottomLeft, Direction.Axis.X);
             ServerLevel overworld = server.getLevel(Level.OVERWORLD);
             return new DWPortalForcer(overworld).findClosestPortalPosition(bottomLeft.atY(s.feet.getY()))
                     .map(BlockPos::toString).orElse(null);
@@ -292,6 +341,35 @@ public final class DimensionalWorldClientTests implements FabricClientGameTest {
                 findPortal(server.getLevel(Level.OVERWORLD), conn.getServerPlayer().blockPosition()));
         moveBoth(context, world, conn, Vec3.atBottomCenterOf(created).add(0.0, 0.0, 2.0));
         frame(context, conn, created, "11-overworld-exit-created");
+    }
+
+    /**
+     * Rewrites the saved POI data of the lone mining portal's chunk (the world is closed) so every
+     * section is valid, empty and unmarked. First checks that the portal's section was saved with
+     * its records and the DW marker.
+     */
+    private static void forgetPortalInStoredPoi(TestWorldSave save, Scenario s) {
+        Path dir = DimensionType.getStorageFolder(MINING, save.getSaveDirectory()).resolve("poi");
+        ChunkPos chunk = ChunkPos.containing(s.lonePortal);
+        try (RegionFileStorage storage = new RegionFileStorage(new RegionStorageInfo("dw-client-test", MINING, "poi"), dir, true)) {
+            CompoundTag data = storage.read(chunk);
+            expect(data != null, "The lone portal's chunk should have saved POI data in " + dir);
+            CompoundTag stored = data.getCompoundOrEmpty("Sections")
+                    .getCompoundOrEmpty(Integer.toString(SectionPos.blockToSectionCoord(s.lonePortal.getY())));
+            expect(stored.getIntOr(DWPoiIndex.MARKER, 0) == DWPoiIndex.VERSION && stored.getListOrEmpty("Records").size() == 6,
+                    "The lone portal's section should be saved with the DW marker and its 6 records, got " + stored);
+            CompoundTag sections = new CompoundTag();
+            for (int y = s.miningMinSection; y <= s.miningMaxSection; y++) {
+                CompoundTag section = new CompoundTag();
+                section.putBoolean("Valid", true);
+                section.put("Records", new ListTag());
+                sections.put(Integer.toString(y), section);
+            }
+            data.put("Sections", sections);
+            storage.write(chunk, data);
+        } catch (IOException e) {
+            throw new UncheckedIOException("Rewriting POI data in " + dir, e);
+        }
     }
 
     private static void forcedExitInStone(ClientGameTestContext context, TestSingleplayerContext world, TestServerConnection conn, Scenario s) {
@@ -430,6 +508,98 @@ public final class DimensionalWorldClientTests implements FabricClientGameTest {
             }
         }
         return "no lit DW portal with an intact ring next to the player at " + sp.blockPosition();
+    }
+
+    private static void rotatedBoatTrip(ClientGameTestContext context, TestSingleplayerContext world,
+                                        TestServerConnection conn, Scenario s) {
+        BlockPos source = s.origin.offset(1_600, 15, 0);
+        BlockPos exit = source;
+        world.getServer().runOnServer(server -> {
+            buildLitRing(server.getLevel(Level.OVERWORLD), source, Direction.Axis.X);
+            buildLitRing(server.getLevel(MINING), exit, Direction.Axis.Z);
+        });
+        teleport(context, world, conn, Level.OVERWORLD, Vec3.atBottomCenterOf(source.south(2)));
+        UUID boatId = world.getServer().computeOnServer(server -> {
+            ServerLevel overworld = server.getLevel(Level.OVERWORLD);
+            Boat boat = EntityTypes.OAK_BOAT.create(overworld, EntitySpawnReason.COMMAND);
+            Zombie rear = EntityTypes.ZOMBIE.create(overworld, EntitySpawnReason.COMMAND);
+            expect(boat != null && rear != null, "Create the boat and its rear passenger");
+            rear.setNoAi(true);
+            rear.setInvulnerable(true);
+            boat.setNoGravity(true);
+            boat.snapTo(source.getX() + 1.0, source.getY() + 0.65, source.getZ() + 0.5, 0.0F, 0.0F);
+            rear.snapTo(boat.position(), 0.0F, 0.0F);
+            expect(overworld.addFreshEntity(boat) && overworld.addFreshEntity(rear), "Spawn the boat and its rear passenger");
+            ServerPlayer player = conn.getServerPlayer();
+            player.setPortalCooldown(0);
+            expect(player.startRiding(boat, true, false) && rear.startRiding(boat, true, false),
+                    "Seat the player in front and the zombie in the rear");
+            boat.positionRider(rear);
+            boat.positionRider(player);
+            return boat.getUUID();
+        });
+        context.waitFor(client -> client.level != null && client.level.dimension().equals(MINING), 400);
+        context.waitTicks(5);
+        world.getServer().runOnServer(server -> {
+            ServerLevel mining = server.getLevel(MINING);
+            Entity boat = mining.getEntity(boatId);
+            ServerPlayer player = conn.getServerPlayer();
+            expect(boat != null && boat.getPassengers().size() == 2 && boat.getPassengers().getFirst() == player,
+                    "Both passengers should arrive still seated in the same boat, got "
+                            + (boat == null ? "no boat" : boat.getPassengers()));
+            Entity rear = boat.getPassengers().get(1);
+            expect(Math.abs(boat.getYRot() - 90.0F) < 1.0F
+                            && Math.abs(rear.getX() - boat.getX()) > 0.4
+                            && Math.abs(rear.getZ() - boat.getZ()) < 0.2,
+                    "Expected a 90-degree seat rotation at the Z-axis exit. Boat: " + boat.position()
+                            + ", yaw " + boat.getYRot() + ", rear passenger " + rear.position());
+            for (Entity e : boat.getSelfAndPassengers().toList()) {
+                expect(e.level() == mining && mining.noBlockCollision(e, e.getBoundingBox()),
+                        e.getType().getDescriptionId() + " should have a clear full arrival box " + e.getBoundingBox());
+            }
+            player.stopRiding();
+            boat.getSelfAndPassengers().toList().forEach(Entity::discard);
+            // The rotated trip leaves a portal ticket that survives a save. Park in a separate
+            // exit that nobody travels through, so its entities are cold after reopening.
+            BlockPos coldExit = exit.offset(608, 0, 0);
+            s.coldBoatExit = coldExit;
+            buildLitRing(mining, coldExit, Direction.Axis.Z);
+            Boat parked = EntityTypes.OAK_BOAT.create(mining, EntitySpawnReason.COMMAND);
+            expect(parked != null, "Create a boat to park in the exit for the cold-save test");
+            parked.setNoGravity(true);
+            parked.setPortalCooldown(1_200);
+            parked.snapTo(coldExit.getX() + 0.5, coldExit.getY() + 0.6, coldExit.getZ() + 1.0, 90.0F, 0.0F);
+            expect(mining.addFreshEntity(parked), "Park the boat in the Z-axis opening");
+            s.parkedBoat = parked.getUUID();
+        });
+        teleport(context, world, conn, Level.OVERWORLD, Vec3.atBottomCenterOf(s.origin.south(2)));
+    }
+
+    private static void checkColdBoat(TestSingleplayerContext world, Scenario s) {
+        world.getServer().runOnServer(server -> {
+            ServerLevel mining = server.getLevel(MINING);
+            ServerLevel overworld = server.getLevel(Level.OVERWORLD);
+            BlockPos exit = s.coldBoatExit;
+            expect(!mining.areEntitiesLoaded(ChunkPos.containing(exit).pack()),
+                    "Precondition: the parked boat's entity section is cold");
+            Entity golem = EntityTypes.IRON_GOLEM.create(overworld, EntitySpawnReason.COMMAND);
+            expect(golem != null, "Create a traveller that cannot stand above the parked boat inside the exit");
+            golem.snapTo(s.origin.getX() + 1.0, s.origin.getY(), s.origin.getZ() + 0.5, 0.0F, 0.0F);
+            WorldBorder border = new WorldBorder();
+            border.setCenter(exit.getX() + 0.5, exit.getZ() + 1.0);
+            border.setSize(4.0);
+            TeleportTransition transition = DWTravel.findExit(mining, border, golem, s.origin, exit);
+            expect(transition == null || !DWPortalGeometry.INSTANCE.interior(exit, Direction.Axis.Z)
+                            .contains(BlockPos.containing(transition.position())),
+                    "A boat saved in the exit must be loaded before deciding whether the golem fits");
+            Entity parked = mining.getEntity(s.parkedBoat);
+            expect(parked != null, "The collision search should load the parked boat from disk");
+            parked.discard();
+            TeleportTransition clear = DWTravel.findExit(mining, border, golem, s.origin, exit);
+            expect(clear != null && DWPortalGeometry.INSTANCE.interior(exit, Direction.Axis.Z)
+                            .contains(BlockPos.containing(clear.position())),
+                    "The original exit should fit once the boat is removed");
+        });
     }
 
     /** Server thread: clears a site, then builds and lights a ring whose opening starts at bottomLeft. */

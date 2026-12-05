@@ -6,33 +6,43 @@ import net.minecraft.core.BlockPos
 import net.minecraft.core.Direction
 import net.minecraft.server.level.ServerLevel
 import net.minecraft.util.BlockUtil
-import net.minecraft.util.Mth
 import net.minecraft.world.entity.Entity
-import net.minecraft.world.level.BlockGetter
+import net.minecraft.world.entity.EntityDimensions
+import net.minecraft.world.entity.LivingEntity
+import net.minecraft.world.item.ItemStack
+import net.minecraft.world.level.CollisionGetter
 import net.minecraft.world.level.block.state.properties.BlockStateProperties
 import net.minecraft.world.level.border.WorldBorder
-import net.minecraft.world.level.portal.PortalShape
 import net.minecraft.world.level.portal.TeleportTransition
 import net.minecraft.world.phys.AABB
 import net.minecraft.world.phys.Vec3
-import net.minecraft.world.phys.shapes.BooleanOp
-import net.minecraft.world.phys.shapes.CollisionContext
+import net.minecraft.world.phys.shapes.EntityCollisionContext
 import net.minecraft.world.phys.shapes.Shapes
+import kotlin.math.PI
 import org.slf4j.Logger
+import java.util.UUID
 
 /**
  * Where [entity] (with everything riding it) arrives through a DW portal, or null to stay at the
  * source portal. Existing exits within 128 blocks of [exitPos] are tried closest first, then a new
- * exit is built. An exit is used only if the arrival box of the entity and of every passenger, at
- * the offsets they keep when teleported together, is inside [border] and free of block collisions.
- * Creation checks the arrival on the planned blocks before changing any, so a null result leaves
- * the target level unchanged.
+ * exit is built.
+ *
+ * An exit is used only if the whole riding group arrives without colliding with blocks or
+ * collidable entities (boats, minecarts, shulkers) and inside [border]: the entity at its arrival
+ * position, and each passenger both where vanilla teleports it (its current offset from its
+ * vehicle) and where vanilla then re-seats it (its seat, rotated with the vehicle's new yaw). For
+ * a new exit this arrival is computed on the planned world before any block is written, and the
+ * transition returned is exactly that arrival, so a null result leaves the target level unchanged
+ * and a non-null one is never cancelled after building.
  *
  * [border] is the target level's world border; tests pass a smaller one.
  */
 object DWTravel {
 
     private val LOGGER: Logger = LogUtils.getLogger()
+
+    /** An arrival position and the yaw change (0 or 90 degrees) between source and exit portal. */
+    class Arrival(val position: Vec3, val yRotDelta: Int)
 
     @JvmStatic
     fun findExit(
@@ -57,6 +67,8 @@ object DWTravel {
         }
 
         val forcer = DWPortalForcer(target, border)
+        val asIs = PlannedLevel(target, emptyMap(), border)
+        val destinationEntities = ArrivalEntities(target)
         val tried = HashSet<BlockPos>()
         for (found in forcer.findPortalsNear(exitPos)) {
             val state = target.getBlockState(found)
@@ -64,22 +76,19 @@ object DWTravel {
                 found, state.getValue(BlockStateProperties.HORIZONTAL_AXIS), 21, Direction.Axis.Y, 21
             ) { p -> target.getBlockState(p) == state }
             if (!tried.add(rectangle.minCorner)) continue
-            val post = TeleportTransition.PLAY_PORTAL_SOUND.then { it.placePortalTicket(found) }
-            transition(target, border, rectangle, state.getValue(PortalBlock.AXIS), axis, offset, entity, post)?.let { return it }
+            val arrival = arrival(asIs, border, rectangle, state.getValue(PortalBlock.AXIS), axis, offset, entity, destinationEntities) ?: continue
+            return transition(target, entity, arrival, TeleportTransition.PLAY_PORTAL_SOUND.then { it.placePortalTicket(found) })
         }
 
-        val arrival = DWPortalForcer.ArrivalCheck { rectangle, rectAxis, blocks ->
-            groupFits(blocks, border, entity, arrivalTarget(rectangle, rectAxis, offset, entity))
+        val check = DWPortalForcer.ArrivalCheck { rectangle, rectAxis, world ->
+            arrival(world, border, rectangle, rectAxis, axis, offset, entity, destinationEntities)?.let {
+                transition(target, entity, it, TeleportTransition.PLAY_PORTAL_SOUND.then(TeleportTransition.PLACE_PORTAL_TICKET))
+            }
         }
         val altAxis = if (axis == Direction.Axis.X) Direction.Axis.Z else Direction.Axis.X
         for (tryAxis in arrayOf(axis, altAxis)) {
-            val created = forcer.createPortal(exitPos, tryAxis, arrival)
-            if (created.isPresent) {
-                return transition(
-                    target, border, created.get(), tryAxis, axis, offset, entity,
-                    TeleportTransition.PLAY_PORTAL_SOUND.then(TeleportTransition.PLACE_PORTAL_TICKET)
-                )
-            }
+            val created = forcer.createPortal(exitPos, tryAxis, check) ?: continue
+            return created.arrival
         }
         LOGGER.warn(
             "No DW portal exit for {} near {} in {}: no existing exit or new site fits it inside the world border; staying at the source portal",
@@ -103,56 +112,151 @@ object DWTravel {
         )
     }
 
-    private fun transition(
-        level: ServerLevel,
+    /**
+     * Where [entity] and its passengers arrive in [rectangle] (a portal on [rectAxis]) when the
+     * target looks like [world], or null. As vanilla: the original's target, moved by
+     * PortalShape.findCollisionFreePosition (run here against [world], so it sees planned blocks),
+     * then the unmoved target; the first one where the whole group fits is used.
+     */
+    @JvmStatic
+    fun arrival(
+        world: CollisionGetter,
+        border: WorldBorder,
+        rectangle: BlockUtil.FoundRectangle,
+        rectAxis: Direction.Axis,
+        axis: Direction.Axis,
+        offset: Vec3,
+        entity: Entity
+    ): Arrival? = arrival(world, border, rectangle, rectAxis, axis, offset, entity, null)
+
+    private fun arrival(
+        world: CollisionGetter,
         border: WorldBorder,
         rectangle: BlockUtil.FoundRectangle,
         rectAxis: Direction.Axis,
         axis: Direction.Axis,
         offset: Vec3,
         entity: Entity,
-        post: TeleportTransition.PostTeleportTransition
-    ): TeleportTransition? {
-        val dims = entity.getDimensions(entity.pose)
+        destinationEntities: ArrivalEntities?
+    ): Arrival? {
         val targetPos = arrivalTarget(rectangle, rectAxis, offset, entity)
-        val safe = PortalShape.findCollisionFreePosition(targetPos, level, entity, dims)
-        // findCollisionFreePosition returns its input when nothing fits, and ignores the world
-        // border and passengers; check both here.
-        val pos = sequenceOf(safe, targetPos).firstOrNull { p ->
-            level.noCollision(entity, dims.makeBoundingBox(p)) && groupFits(level, border, entity, p)
-        } ?: return null
+        val dims = entity.getDimensions(entity.pose)
+        val yRotDelta = if (axis == rectAxis) 0 else 90
+        val bodies = ridingPositions(entity, yRotDelta)
+        val lift = -bodies.minOf { it.offset.y }
+        val starts = if (lift > 0) listOf(targetPos, targetPos.add(0.0, lift, 0.0)) else listOf(targetPos)
+        for (start in starts) {
+            val safe = collisionFreePosition(world, start, entity, dims)
+            for (pos in listOf(safe, start).distinct()) {
+                val boxes = arrivalBoxes(bodies, pos)
+                if (!groupFits(world, border, boxes)) continue
+                if (destinationEntities != null) {
+                    if (!destinationEntities.loadFor(boxes.map { it.box })) continue
+                    val updated = arrivalBoxes(ridingPositions(entity, yRotDelta), pos)
+                    if (entity.isRemoved || !destinationEntities.isLoadedFor(updated.map { it.box }) ||
+                        !groupFits(world, border, updated)
+                    ) continue
+                }
+                return Arrival(pos, yRotDelta)
+            }
+        }
+        return null
+    }
+
+    private fun transition(
+        level: ServerLevel,
+        entity: Entity,
+        arrival: Arrival,
+        post: TeleportTransition.PostTeleportTransition
+    ): TeleportTransition {
         val speed = entity.deltaMovement
-        val i = if (axis == rectAxis) 0 else 90
-        val vec3 = if (axis == rectAxis) speed else Vec3(speed.z, speed.y, -speed.x)
+        val vec3 = if (arrival.yRotDelta == 0) speed else Vec3(speed.z, speed.y, -speed.x)
         // Absolute rotation (empty relatives set), same as the 1.21 DimensionTransition.
-        return TeleportTransition(level, pos, vec3, entity.yRot + i, entity.xRot, post)
+        return TeleportTransition(
+            level, arrival.position, vec3, entity.yRot + arrival.yRotDelta, entity.xRot, PortalArrival(entity.uuid, post)
+        )
     }
 
-    /**
-     * True if [root] placed at [rootPos], and each passenger at the same offset from it as now,
-     * is inside [border] and does not collide with any block in [blocks].
-     */
+    /** Identifies DW transitions and seats the complete group as soon as the root arrives. */
+    class PortalArrival(
+        private val root: UUID,
+        private val post: TeleportTransition.PostTeleportTransition
+    ) : TeleportTransition.PostTeleportTransition {
+        override fun onTransition(entity: Entity) {
+            if (entity.uuid == root) seatPassengers(entity)
+            post.onTransition(entity)
+        }
+
+        private fun seatPassengers(vehicle: Entity) {
+            for (passenger in vehicle.passengers) {
+                vehicle.positionRider(passenger)
+                seatPassengers(passenger)
+            }
+        }
+    }
+
+    /** Vanilla PortalShape.findCollisionFreePosition, on any [CollisionGetter] rather than a ServerLevel. */
+    private fun collisionFreePosition(world: CollisionGetter, bottomCenter: Vec3, entity: Entity, dims: EntityDimensions): Vec3 {
+        if (dims.width() > 4.0f || dims.height() > 4.0f) return bottomCenter
+        val halfHeight = dims.height() / 2.0
+        val center = bottomCenter.add(0.0, halfHeight, 0.0)
+        val allowedCenters = Shapes.create(
+            AABB.ofSize(center, dims.width().toDouble(), 0.0, dims.width().toDouble()).expandTowards(0.0, 1.0, 0.0).inflate(1.0E-6)
+        )
+        return world.findFreePosition(entity, allowedCenters, center, dims.width().toDouble(), dims.height().toDouble(), dims.width().toDouble())
+            .map { it.subtract(0.0, halfHeight, 0.0) }
+            .orElse(bottomCenter)
+    }
+
+    /** Full boxes, both on transfer and after vanilla moves passengers to their seats. */
     @JvmStatic
-    fun groupFits(blocks: BlockGetter, border: WorldBorder, root: Entity, rootPos: Vec3): Boolean {
-        val delta = rootPos.subtract(root.position())
-        val dims = root.getDimensions(root.pose)
-        return root.selfAndPassengers.allMatch { e ->
-            val box = if (e === root) dims.makeBoundingBox(rootPos) else e.boundingBox.move(delta)
-            border.isWithinBounds(box) && !collidesWithBlocks(blocks, e, box)
+    fun groupFits(world: CollisionGetter, border: WorldBorder, root: Entity, rootPos: Vec3, yRotDelta: Int): Boolean =
+        groupFits(world, border, arrivalBoxes(ridingPositions(root, yRotDelta), rootPos))
+
+    private data class Body(val entity: Entity, val offset: Vec3)
+
+    private fun ridingPositions(root: Entity, yRotDelta: Int): List<Body> = buildList {
+        val turn = (-yRotDelta * PI / 180).toFloat()
+        add(Body(root, Vec3.ZERO))
+
+        fun addPassengers(vehicle: Entity, seatedOffset: Vec3) {
+            for (passenger in vehicle.passengers) {
+                val transferred = passenger.position().subtract(root.position())
+                val vehicleAnchor = vehicle.getPassengerRidingPosition(passenger).subtract(vehicle.position())
+                val passengerAnchor = passenger.getVehicleAttachmentPoint(vehicle)
+                // Vanilla adds the same yaw delta to the vehicle and passenger. Both attachment
+                // vectors rotate with their respective entities before positionRider subtracts them.
+                val seated = seatedOffset.add(vehicleAnchor.subtract(passengerAnchor).yRot(turn))
+                add(Body(passenger, transferred))
+                add(Body(passenger, seated))
+                addPassengers(passenger, seated)
+            }
         }
+
+        addPassengers(root, Vec3.ZERO)
     }
 
-    private fun collidesWithBlocks(blocks: BlockGetter, entity: Entity, box: AABB): Boolean {
-        val boxShape = Shapes.create(box)
-        val context = CollisionContext.of(entity)
-        // One cell below the box, like vanilla, for blocks taller than a cell (fences, walls).
-        for (p in BlockPos.betweenClosed(
-            Mth.floor(box.minX), Mth.floor(box.minY) - 1, Mth.floor(box.minZ),
-            Mth.floor(box.maxX), Mth.floor(box.maxY), Mth.floor(box.maxZ)
-        )) {
-            val shape = blocks.getBlockState(p).getCollisionShape(blocks, p, context)
-            if (!shape.isEmpty && Shapes.joinIsNotEmpty(shape.move(p), boxShape, BooleanOp.AND)) return true
+    private data class ArrivalBox(val entity: Entity, val box: AABB)
+
+    private fun arrivalBoxes(bodies: List<Body>, rootPos: Vec3): List<ArrivalBox> =
+        bodies.map { (entity, offset) ->
+            ArrivalBox(entity, entity.getDimensions(entity.pose).makeBoundingBox(rootPos.add(offset)))
         }
-        return false
-    }
+
+    private fun groupFits(world: CollisionGetter, border: WorldBorder, boxes: List<ArrivalBox>): Boolean =
+        boxes.all { (entity, box) ->
+            border.isWithinBounds(box) &&
+                world.getBlockCollisionsFromContext(ArrivalCollisionContext(entity, box.minY), box).none() &&
+                world.noEntityCollision(entity, box)
+        }
+
+    // CollisionContext.withPosition uses placement rules, which ignore scaffolding and powder snow.
+    private class ArrivalCollisionContext(entity: Entity, bottomY: Double) : EntityCollisionContext(
+        entity.isDescending,
+        false,
+        bottomY,
+        (entity as? LivingEntity)?.mainHandItem ?: ItemStack.EMPTY,
+        false,
+        entity
+    )
 }
