@@ -24,6 +24,7 @@
     }
   ],
   "textures": {
+    "particle": "dimensionalworld:block/portal",
     "portal": "dimensionalworld:block/portal"
   }
 }
