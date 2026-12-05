@@ -5,9 +5,9 @@ Branch `fabric-26.2`. Mod: RealGrond's Dimensional World (Apache-2.0), mod id `d
 ## Result
 
 - Jar: `build/libs/dimensionalworld-1.0.0+26.2.jar`
-- SHA-256: `5db1e491a22ab5977663324519c1dddcb4d3a375f6989037eee40fd571e8a6ec`
+- SHA-256: `3e30f94a177a7b6d28cda6d0c1076c8fc40807a837b7b2679991995d170c44e2`
 - Sources jar: `build/libs/dimensionalworld-1.0.0+26.2-sources.jar`
-- Built from `9311ac0`. Later commits change only this document. The jar has fixed entry timestamps (1980-02-01), and the client GameTest run rebuilt it to the same SHA-256.
+- Built from `c586034` (review round 2) with `clean build`. Later commits change only this document. The jar has fixed entry timestamps (1980-02-01).
 
 ## Versions
 
@@ -38,7 +38,9 @@ Branch `fabric-26.2`. Mod: RealGrond's Dimensional World (Apache-2.0), mod id `d
 | Models, blockstates, items | datagen | hand-written JSON under `assets/dimensionalworld/` |
 | Recipes | datagen | hand-written JSON (plain-string ingredients, 26.2 format) |
 | Datagen | `DataGenerators.kt`, `runData` | removed |
-| Mixin config | `dimensionalworld.mixins.json` | removed |
+| Mixin config | `dimensionalworld.mixins.json` (empty) | `dimensionalworld.mixins.json` with one mixin, `PoiManagerMixin` (see "Exit lookup and existing worlds") |
+| Exit lookup | 128-block spiral of `getBlockState` calls | POI type `dimensionalworld:portal` (`DWPoi`, `PoiHelper.register`), queried like vanilla's `PortalForcer` |
+| Fluid resistance | inherited from the nether portal block | `PortalBlock` implements `LiquidBlockContainer` and refuses every fluid |
 
 ## Deviations from the NeoForge build
 
@@ -56,6 +58,9 @@ Branch `fabric-26.2`. Mod: RealGrond's Dimensional World (Apache-2.0), mod id `d
 12. **`nether_portal_spawns_piglin` is `true`, not dropped.** The review asked to drop `nether_portal_spawns_piglin: false` because the original had `natural: true`. In 26.2 the attribute defaults to `false` (`EnvironmentAttributes.NETHER_PORTAL_SPAWNS_PIGLINS`), so dropping the line would keep `false`. Setting it to `true` is what reproduces `natural: true`, matching the vanilla Overworld. `MiningSkyGameTests.miningDimensionRulesMatchOriginal` asserts it.
 13. **Portal break rule.** See "Portal validation" below. The original's rule was accidental. This port uses the intended rule: a ring stays lit while it is intact and clears when any frame block, corners included, is removed.
 14. **Forced exits never trap.** See "Forced exit safety" below. The original could build an exit at the world border or the height limit, or bury the player in solid rock.
+15. **Exit lookup uses POI.** The original scanned every block in a 257×257 square, generating chunks as it went. This port registers a POI type for the portal block and looks it up like vanilla's `PortalForcer`. The search square (128 blocks each way) and the nearest-first order are the same. See "Exit lookup and existing worlds".
+16. **Fluids.** The original portal block has no fluid handling of its own. It does not block motion and is not one of the blocks `FlowingFluid` excludes by identity (the nether portal is), so water and lava could flow into the opening and break it. The portal now refuses fluids (`LiquidBlockContainer.canPlaceLiquid` returns `false`), which is the same result vanilla gets for the nether portal through `FlowingFluid`. A forced exit also seals any fluid next to the cells it clears.
+17. **Riding groups.** The original teleported the root entity and let passengers clip into blocks. This port checks every passenger at the offset vanilla's `teleportCrossDimension` gives it, and cancels the trip if any of them would be inside a block or outside the border.
 
 ## Saves
 
@@ -92,20 +97,35 @@ This port shares one geometry helper, `DWPortalGeometry`, between lighting (`DWP
 
 ## Forced exit safety
 
-`DWPortalForcer.createPortal` keeps the original search: the 16-block spiral, its one-block column offset against the axis, the footing rule (`isFaceSturdy(UP)`), and the preference for a site with free space on both sides over a site with space on one side. It adds the following:
+`DWPortalForcer.createPortal` keeps the original search: the 16-block spiral, its one-block column offset against the axis, the footing rule (`isFaceSturdy(UP)`), and the preference for a site with free space on both sides over a site with space on one side. Every candidate is now planned, checked and only then written:
 
-- **Bounds.** A site is used only if all 14 ring blocks are inside the world border and between `getMinY()` and the logical top.
-- **One-sided sites.** A site with space on one side only is kept if one side already has a lane: a sturdy floor and two passable, fluid-free cells in front of both opening columns. Otherwise one side is cleared: the floor becomes a portal frame if it is not sturdy, and the three cells above become air.
-- **Fallback.** If no site exists, the original fallback position is tried first (y clamped to `[minY + 1, topY - 9]`, clamped to the border), then positions up to 3 blocks away in order of distance. The first one whose ring and pocket fit the bounds is used, and a vanilla-style pocket is cleared: frame floor, and air above it on both sides of the opening.
-- **Other axis.** `PortalBlock.getExitPortal` tries the entry portal's axis first, then the other axis.
-- **No site.** If neither axis fits, nothing is built and `getPortalDestination` returns `null`, so the entity stays at the source portal.
-- **Arrival box.** If `PortalShape.findCollisionFreePosition` finds no collision-free arrival box, the teleport is cancelled the same way.
+1. **Candidates, in order.** Sites with space on both sides (no clearing). Then each one-sided site: first with an existing lane on either side (a sturdy floor and two passable, fluid-free cells in front of both opening columns), then with a cleared lane on either side (frame floor if not sturdy, three cells of air above it). Then the fallback positions: the original fallback (y clamped to `[minY + 1, topY - 9]`, clamped to the border) and positions up to 3 blocks away by distance, each with a vanilla-style pocket (frame floor, air on both sides of the opening).
+2. **Plan.** The clearing, the 14 ring blocks and the 6 interior cells go into one ordered map. Ring and interior are inserted after the clearing, so a ring block never gets overwritten by pocket air.
+3. **Seals.** Any neighbour of a planned air cell that holds a fluid, or a falling block (sand, gravel) directly above it, becomes a frame block in the plan, written first.
+4. **Protection.** Every planned edit must pass `mayReplace`: inside the build height and the border, and the current block has no block entity, is not unbreakable (destroy speed < 0), is not in `#minecraft:features_cannot_replace`, and is not an existing portal frame. A candidate with any blocked edit is dropped as a whole.
+5. **Arrival.** `DWTravel` passes an arrival check. It runs against an overlay of the planned blocks on the level (`PlannedBlocks`), so the arrival box and passenger boxes are tested before anything is written.
+6. **Commit.** Only a candidate that passes both checks is written. If every candidate fails on both axes, nothing is written, `getPortalDestination` returns `null`, a WARN is logged, and the entity stays at the source portal.
+
+`DWTravel.findExit` handles existing exits the same way. It walks the POI results nearest first, skips portals outside the target border, and uses the first one where `findCollisionFreePosition` (or the raw arrival point) gives a box that is collision-free, inside `WorldBorder.isWithinBounds(AABB)`, and leaves every passenger collision-free and inside the border. Only when no existing exit fits does it create one.
+
+## Exit lookup and existing worlds
+
+The lookup is `PoiManager.ensureLoadedAndValid(level, pos, 128)` followed by `getInSquare(dimensionalworld:portal, pos, 128, ANY)`, filtered to the logical height and the border, sorted by distance and then by Y. This matches vanilla's `PortalForcer`. `ensureLoadedAndValid` loads chunks only up to the `FULL` status of chunks that already exist on disk. It does not generate new terrain the way the original scan did.
+
+POI records are added through `ServerLevel.updatePOIOnBlockStateChange`, which defers the change to the next server task. A portal lit in one tick is indexed in the next. This is the same as vanilla nether portals.
+
+Worlds that already contain DW portals from an earlier build of this port were saved without POI records for them. On chunk load, vanilla calls `PoiManager.checkConsistencyWithBlocks` for every section:
+
+- A section with no stored POI data that may hold POI blocks is rescanned by vanilla. DW portals in it are indexed with no help.
+- A section whose stored POI data is marked valid (because it held another POI, a bed for example) is not rescanned by vanilla. `PoiManagerMixin` injects at the `TAIL` of `checkConsistencyWithBlocks`. If the section's palette may contain a DW portal, it adds a record for every DW portal cell that has none.
+
+The mixin target `PoiManager.checkConsistencyWithBlocks(SectionPos, LevelChunkSection)` was checked against the 26.2 sources. The mixin config has `required: true` and `defaultRequire: 1`, so a missing target fails at startup.
 
 ## Tests
 
 ### Server GameTests (`src/gametest/java/.../DimensionalWorldGameTests.java`)
 
-Run with `./gradlew runGameTest` (also run by `build`). 13 of 13 required tests passed, including the stock `minecraft:default` test.
+Run with `./gradlew runGameTest` (also run by `build`). 23 of 23 required tests passed, including the stock `minecraft:default` test.
 
 `DimensionalWorldGameTests`:
 
@@ -126,6 +146,21 @@ Run with `./gradlew runGameTest` (also run by `build`). 13 of 13 required tests 
 - `removingAnyRingBlockClearsOpeningX` / `Z`: for each of the 14 ring blocks, corners included, a freshly lit ring loses its whole opening when that block is removed. With the `PortalFrame` hook disabled, the test fails at ring block 0 (a corner), as expected.
 - `forcedExitInSolidStoneLeavesWalkableLanes`: with solid stone from `getMinY()` to the logical top over a 43×43 area, `createPortal` on each axis builds a ring inside the bounds, lights it, and leaves a sturdy floor and room for a player-sized box in the opening and on both sides.
 
+`PortalTravelGameTests` (review round 2). The tests that depend on the POI index start 5 ticks after the exits are built, because POI changes are deferred by one server task:
+
+- `existingExitOutsideBorderIsSkipped` (finding 1): two exits 20 blocks apart. With the level border the near one is used. With a border that excludes the near one, the far one is used, the arrival box is inside the border, and no block changes.
+- `noExitInsideBorderCancelsTravelWithoutEdits` (findings 1, 2): an exit with a 3.5-block border around it. `findExit` returns `null` and a 41×41 snapshot around it is unchanged.
+- `fallbackPocketSkipsBlockEntitiesAndBedrock` (finding 2): solid stone, with a barrel holding 7 diamonds (X axis) or bedrock (Z axis) inside the first fallback pocket. The forcer moves to another fallback site, lights it with lanes on both sides, and the barrel and its contents or the bedrock are untouched.
+- `clearedLaneSkipsBlockEntity` (finding 2): a one-sided slot with a barrel where the first lane would be cleared. The portal is built in the slot, the barrel is intact, and the other lane is cleared and walkable.
+- `litPortalHoldsBackWaterAndLava` (finding 3): water in front of the bottom row and lava behind the middle row of a lit portal. A control water source flows normally. The portal is still lit after 80 ticks.
+- `forcedExitSealsAdjacentFluids` (finding 3): a forced exit in stone with water above one lane, lava and sand above the other, water beyond the lane end, and water behind the seal blocks. The fluid and sand cells become frames, no fluid touches a cleared cell, and after 100 ticks the control cavity has flowed, the portal is lit, and both lanes are dry.
+- `exitLookupUsesPoiIndex` (finding 4): a lit exit has POI records. It is found from 100 blocks away in both directions and not from 200.
+- `poiHealIndexesPortalsMissingFromStoredData` (finding 4): the POI records of a lit exit are removed, the lookup is empty, then `checkConsistencyWithBlocks` on its section (the chunk-load path) indexes all 6 cells again.
+- `mountedGroupTooTallStaysPutWithoutEdits` (finding 5): an iron golem riding a chicken. The chicken alone fits the 3-high opening, the group does not. `findExit` returns `null` and nothing changes. After the golem dismounts, the chicken uses the exit.
+- `smallMountedGroupArrivesTogether` (finding 5): a baby zombie on a chicken arrives together, and the rider's box at its transferred offset is collision-free and inside the border.
+
+Mutation check: with the fluid refusal, the seals, the block-entity and unbreakable protection, the border check in `groupFits`, the passenger check, and the mixin each disabled in one run, 8 tests fail: every test above except `exitLookupUsesPoiIndex` (no mutation targeted it) and `smallMountedGroupArrivesTogether` (a positive case). All changes were restored.
+
 ### Client GameTests (`src/gametest/java/.../DimensionalWorldClientTests.java`)
 
 Run with `./gradlew runClientGameTest` under Xvfb. Steps:
@@ -139,6 +174,7 @@ Run with `./gradlew runClientGameTest` under Xvfb. Steps:
 7. Enter a Z-axis portal. Check the arrival and that the exit portal is on the Z axis.
 8. A lit mining-dimension portal with no Overworld partner creates an Overworld exit within 17 blocks.
 9. Fill the mining side of a new Overworld portal with stone up to the logical top over a 45×45 area, then enter. Check the arrival and that a player box fits one block in front of or behind the arrival spot on a sturdy floor.
+9b. Place a water source in front of the top row of a lit X-axis portal and wait 60 ticks. Check the water reached the floor in front, the portal is still lit, and no portal cell holds a fluid. On the client, check that the particle sprite of both portal states (X and Z) is `dimensionalworld:block/portal` (finding 6: before the fix, the models had no `particle` texture and broke into missing-texture particles).
 10. Close and reopen the save. Check the mining dimension level exists, the Overworld interior is lit, the ring is complete, and the mining-side portal is still a portal block. Set the time to 18000 and take the mining sky screenshot again.
 
 ## Screenshots
@@ -159,19 +195,21 @@ Captured by the final client run, in `build/run/clientGameTest/screenshots/`:
 | `0009_10-z-axis-portal.png` | Lit Z-axis portal after a Z-axis trip |
 | `0010_11-overworld-exit-created.png` | The Overworld exit built for the unpartnered mining portal |
 | `0011_12-forced-exit-in-stone.png` | View from the cleared lane in solid stone: the lit portal fills the frame, a frame block on the right, dark all round because the pocket is sealed in stone. It cannot show the lane itself; the assertions in step 9 and `forcedExitInSolidStoneLeavesWalkableLanes` cover it |
-| `0012_13-after-reload.png` | Lit Overworld portal after reopening the save |
-| `0013_14-mining-sky-after-reload.png` | Mining dimension after the reload at clock 18000: the same sunset as 05 and 06 (one bee in view) |
+| `0012_12b-water-against-portal.png` | Water poured in front of the lit portal's top row falls down the front of the opening and spreads over the floor; the teal portal is still lit behind it |
+| `0013_13-after-reload.png` | Lit Overworld portal after reopening the save |
+| `0014_14-mining-sky-after-reload.png` | Mining dimension after the reload at clock 18000: the same sunset as 05 and 06 (one bee in view) |
 
-All fourteen were opened and inspected. The files in `build/run/clientGameTest/screenshots/` come from the client run just before the final one, on the same code (`9311ac0`). The final run's screenshots were wiped when the dedicated-server boot recreated `build/run/`. Shots 05, 06, 07, 12 and 14 of the final run were inspected before that and match.
+All fifteen were captured by the round-2 client run on the code of `c586034`. Shots 11, 12 and 12b were opened and inspected in round 2; the others were inspected in round 1 and their steps are unchanged. The final `clean build` deleted `build/run/`, so the files are no longer on disk; re-run `runClientGameTest` to regenerate them.
 
 ## Verification log
 
 | Gate | Command | Result |
 |---|---|---|
-| Clean build (final jar) | `export JAVA_HOME=/home/naki/.local/opt/android-studio/jbr; flock /tmp/mcmods-game.lock ./gradlew clean build --offline` | `BUILD SUCCESSFUL in 47s`; "All 13 required tests passed" (`/tmp/dw-final-build.log`) |
-| Client GameTests (final jar) | `ALSOFT_DRIVERS=null flock /tmp/mcmods-game.lock xvfb-run -a ./gradlew runClientGameTest --offline` | `BUILD SUCCESSFUL in 2m 14s`, `CLIENT_EXIT=0`, 14 screenshots (`/tmp/dw-final-client.log`) |
-| Dedicated server boot (final jar) | `(sleep 150; echo stop) \| flock /tmp/mcmods-game.lock ./gradlew runServer --offline` | `Done (7.418s)`, `dimensionalworld:mining_dimension` saved at startup and on `stop`, `SERVER_EXIT=0`; the only WARN is the known missing `build/classes/java/main` class path entry; no ERROR lines (`/tmp/dw-final-server2.log`). The first attempt stopped at the EULA prompt because `run/eula.txt` had been removed; it was set to `eula=true` and the boot re-run |
-| Jar audit | `unzip -p build/libs/dimensionalworld-1.0.0+26.2.jar fabric.mod.json`; `unzip -l` | version `1.0.0+26.2` expanded, `main` entrypoint `io.github.realgrond.dimensionalworld.common.Dimensionalworld` present in the jar, `fabric-api` `>=0.156.0+26.2` |
+| Clean build (final jar) | `export JAVA_HOME=/home/naki/.local/opt/android-studio/jbr; flock /tmp/mcmods-game.lock ./gradlew clean build --offline` | `BUILD SUCCESSFUL in 2m 35s`; "All 23 required tests passed" |
+| Client GameTests | `ALSOFT_DRIVERS=null flock /tmp/mcmods-game.lock xvfb-run -a ./gradlew runClientGameTest --offline` | `BUILD SUCCESSFUL in 2m 20s`, exit 0, 15 screenshots including `12b-water-against-portal` |
+| Dedicated server boot | `flock /tmp/mcmods-game.lock sh -c '(sleep 150; echo stop) \| ./gradlew runServer --offline'` | `Done (0.683s)`, `Stopping the server` on `stop`, `dimensionalworld:mining_dimension` saved at startup and on stop, exit 0, no WARN or ERROR lines, mixin config loaded (`required: true`). The first attempt used `(sleep 150; echo stop) \| flock …`: the lock was held by another project's run and the build took most of the 150 s, so `stop` arrived 8 s after startup and logged "An unexpected error occurred while trying to execute that command", and the server stayed up. It was stopped and re-run with the timer started inside the lock |
+| Jar audit | `unzip -p build/libs/dimensionalworld-1.0.0+26.2.jar fabric.mod.json`; `unzip -l` | version `1.0.0+26.2` expanded, `main` entrypoint `io.github.realgrond.dimensionalworld.common.Dimensionalworld` present in the jar, `fabric-api` `>=0.156.0+26.2`, `mixins: [dimensionalworld.mixins.json]`; `PoiManagerMixin`, `DWPoi`, `DWTravel` and both portal models are in the jar |
+| Round-2 mutation check | `runGameTest` with the fluid refusal, the seals, the block-entity and unbreakable protection, the border check in `groupFits`, the passenger check and the mixin disabled | 8 `PortalTravelGameTests` fail, each on its own assertion; all changes restored |
 | No Forge references | `grep -rn "net.minecraftforge\|net.neoforged" src` | no matches (exit 1) |
 | Portal-frame hook mutation check | `PortalShapeGameTests` with `PortalFrame.affectNeighborsAfterRemoval` disabled | `removingAnyRingBlockClearsOpening*` fail at ring block 0 (a corner); hook restored |
 
@@ -185,10 +223,12 @@ The Loom warning "Class path entries reference missing files" names `build/class
 2. **Client GameTests are not in CI.** They need a display. CI runs `./gradlew --no-daemon clean build`, which includes the server GameTests only.
 3. **Release workflow is disabled.** `release.yml` has `if: false` on its publish job. The Modrinth dependency IDs for Fabric API and fabric-language-kotlin are not verified, so none are set.
 4. **FLK version** is older than the brief asked for (deviation 1).
-5. **Untested safety paths.** The cancelled teleport (no site on either axis, or no collision-free arrival box) and a world border too small for any ring are not exercised by a test. They are reached only by code review of `PortalBlock.getExitPortal` and `createDimensionTransition`.
-6. **Break and survive in the client.** The break and survive rules are tested by server GameTests only, not through player block-breaking in the client test.
-7. **Screenshot 12** cannot show the cleared lane, because the pocket is enclosed in stone (see Screenshots).
-8. **NeoForge save upgrade** is out of scope and untested (see Saves).
+5. **Tall riding groups are declined.** The opening is 3 blocks high. A group taller than that, such as an iron golem on a chicken, is refused rather than clipped, and the entities stay at the source portal. Players get no message; a WARN is logged on the server. Player-on-mount groups (horse, camel) are not tested.
+6. **POI timing.** A portal lit in one tick is indexed one server task later, as vanilla nether portals are. A trip in that same tick does not see the new exit.
+7. **Particle check is client-only.** Finding 6 is verified in the client test (step 9b) through the baked model's particle sprite. No server test covers it, because the server has no models.
+8. **Break and survive in the client.** The break and survive rules are tested by server GameTests only, not through player block-breaking in the client test.
+9. **Screenshot 12** cannot show the cleared lane, because the pocket is enclosed in stone (see Screenshots).
+10. **NeoForge save upgrade** is out of scope and untested (see Saves).
 
 ## Process notes
 
@@ -196,3 +236,4 @@ The Loom warning "Class path entries reference missing files" names `build/class
 - One build failed with `Gradle build daemon disappeared unexpectedly` while the server GameTests were running. It was re-run from scratch under the lock.
 - `./gradlew --stop` was not used.
 - Review-fix round (findings 1–7): every game launch ran under `flock /tmp/mcmods-game.lock` with `--offline`.
+- Review round 2 (findings 1–6): every game launch ran under the lock with `--offline`. Decompiled 26.2 sources were extracted to `/tmp` to check the mixin target and APIs, then deleted.
